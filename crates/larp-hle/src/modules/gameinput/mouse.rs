@@ -755,6 +755,7 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
 
 struct LiveStore {
     path: PathBuf,
+    last_mtime: Option<std::time::SystemTime>,
     raw_text: String,
     entries: HashMap<String, String>,
     bindings: Arc<Bindings>,
@@ -1220,8 +1221,13 @@ fn store() -> &'static Mutex<LiveStore> {
             "mouse & keyboard config ready"
         );
 
+        let final_path = loaded_path.unwrap_or_else(default_controls_save_path);
+        let last_mtime = std::fs::metadata(&final_path)
+            .and_then(|m| m.modified())
+            .ok();
         let live = LiveStore {
-            path: loaded_path.unwrap_or_else(default_controls_save_path),
+            path: final_path,
+            last_mtime,
             raw_text,
             entries: custom,
             bindings,
@@ -1238,11 +1244,80 @@ fn store() -> &'static Mutex<LiveStore> {
     })
 }
 
+static LAST_RELOAD_CHECK_US: AtomicU64 = AtomicU64::new(0);
+
+/// Hot-reloads `controls.ini` from disk at most once per second if its
+/// modification timestamp changed externally.
+fn maybe_reload_from_disk() {
+    let now = super::now();
+    let last = LAST_RELOAD_CHECK_US.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 1_000_000 {
+        return;
+    }
+    if LAST_RELOAD_CHECK_US
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(mut guard) = store().try_lock() else {
+        return;
+    };
+    let Ok(mtime) = std::fs::metadata(&guard.path).and_then(|m| m.modified()) else {
+        return;
+    };
+    if guard.last_mtime == Some(mtime) {
+        return;
+    }
+    let Some(text) = read_controls(&guard.path) else {
+        return;
+    };
+    let parsed = parse_ini_text(&text);
+    let profile = infer_profile(&parsed);
+    let custom = with_preset_additions(&parsed, profile);
+    if let Some(v) = custom.get("sensitivity").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite() && *v > 0.05) {
+        guard.sens = v;
+    }
+    if let Some(v) = custom.get("invert_y") {
+        guard.invert_y = v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    if let Some(v) = custom.get("wheel_invert") {
+        guard.wheel_invert = v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    if let Some(v) = custom.get("vehicle_auto_center").and_then(|s| AutoCenterMode::parse(s)) {
+        guard.vehicle_auto_center = v;
+    }
+    if let Some(v) = custom.get("keyboard_driving") {
+        guard.keyboard_driving = v == "1" || v.eq_ignore_ascii_case("true");
+    }
+    if let Some(v) = custom.get("walk_scale").and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite() && (0.05..=1.0).contains(v)) {
+        WALK_SCALE_BITS.store(v.to_bits(), Ordering::Relaxed);
+    }
+    if let Some(v) = custom.get("lmb_melee") {
+        LMB_MELEE.store(v == "1" || v.eq_ignore_ascii_case("true"), Ordering::Relaxed);
+    }
+    if let Some(v) = custom.get("flight_mouse") {
+        FLIGHT_MOUSE.store(v == "1" || v.eq_ignore_ascii_case("true"), Ordering::Relaxed);
+    }
+    guard.raw_text = text;
+    guard.entries = custom;
+    guard.profile = profile;
+    guard.bindings = Arc::new(build_bindings(&guard.entries));
+    guard.last_mtime = Some(mtime);
+    sync_atomics(&guard);
+    let prompt_keys = bound_keys_of(&guard.bindings);
+    drop(guard);
+    larp_game::prompts::update_bound_keys(prompt_keys);
+    tracing::info!("mouse & keyboard: hot-reloaded controls.ini from disk");
+}
+
 /// Returns the active bindings snapshot (cached per thread via `CONFIG_REV` so
 /// the 8 ms poll never contends on `store()` unless settings were edited).
 fn load_config() -> Arc<Bindings> {
     if !STORE_INIT.load(Ordering::Acquire) {
         let _ = store();
+    } else {
+        maybe_reload_from_disk();
     }
     thread_local! {
         static CACHE: std::cell::RefCell<Option<(u64, Arc<Bindings>)>> = const { std::cell::RefCell::new(None) };
@@ -1264,16 +1339,27 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text) = {
+    let (path, text, prompt_keys) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
+        (
+            guard.path.clone(),
+            guard.raw_text.clone(),
+            bound_keys_of(&guard.bindings),
+        )
     };
-    save_atomic(&path, &text)
-        .map(|()| path)
-        .map_err(|e| e.to_string())
+    larp_game::prompts::update_bound_keys(prompt_keys);
+    let res = save_atomic(&path, &text)
+        .map(|()| path.clone())
+        .map_err(|e| e.to_string());
+    if res.is_ok()
+        && let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified())
+    {
+        store().lock().unwrap_or_else(|e| e.into_inner()).last_mtime = Some(mtime);
+    }
+    res
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -2011,10 +2097,63 @@ pub fn weapon_read_wanted() -> bool {
     LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0
 }
 
-/// On foot and unarmed, LMB also presses X (melee) when `lmb_melee` is on.
-/// Unknown weapon state: nothing, so hip fire never reloads.
-fn apply_lmb_melee(on_foot: bool, wheel_open: bool, mb: u32, enabled: bool, unarmed: Option<bool>, buttons: &mut u32) {
-    if enabled && on_foot && !wheel_open && mb & MB_LEFT != 0 && unarmed == Some(true) {
+/// RAGE JOAAT hashes of real melee weapons (NOT unarmed) where LMB alone
+/// swings (`X`) and suppresses `RT` (throw) so bats/knives/hammers don't get
+/// thrown on bare LMB, while RMB + LMB passes `LT + RT` through to throw.
+fn is_real_melee_weapon_hash(hash: u32) -> bool {
+    matches!(
+        hash,
+        0x958a_4a8f // weapon_bat
+            | 0x99b5_07ea // weapon_knife
+            | 0xf9e6_aa4b // weapon_bottle
+            | 0x84bd_7bfd // weapon_crowbar
+            | 0xdd5d_f8d9 // weapon_machete
+            | 0x4e87_5f73 // weapon_hammer
+            | 0x1904_4ee0 // weapon_wrench
+            | 0x678b_81b1 // weapon_nightstick
+            | 0x440e_4788 // weapon_golfclub
+            | 0xf9dc_bf2d // weapon_hatchet
+            | 0x9411_7305 // weapon_poolcue
+            | 0xdfe3_7640 // weapon_switchblade
+            | 0xd8df_3c3c // weapon_knuckle
+            | 0x8bb0_5fd7 // weapon_flashlight
+            | 0x92a2_7487 // weapon_dagger
+            | 0xcd27_4149 // weapon_battleaxe
+            | 0x3813_fc08 // weapon_stone_hatchet
+            | 0x6589_186a // weapon_candycane
+            | 0xdac0_0025 // weapon_stunrod
+            | 0x4366_8e77 // weapon_shovel
+            | 0xffb1_116e // weapon_sledgehammer
+            | 0xb623_e6f5 // weapon_katana
+            | 0xeda9_4400 // weapon_screwdriver
+            | 0x142d_fa80 // weapon_pipewrench
+            | 0x6079_a5f3 // weapon_brassknuckles
+            | 0x640f_3759 // weapon_baseballbat
+            | 0x717d_e4e5 // weapon_cleaver
+    )
+}
+
+/// On foot with unarmed or a real melee weapon:
+/// - Holding RMB + LMB never injects X so aiming + throwing (bottles, bats) works cleanly.
+/// - Bare LMB while unarmed injects X while KEEPING RT so RT-based minigames (nailing, drills) still work.
+/// - Bare LMB with a real melee weapon (bat/knife/hammer) injects X and suppresses RT so it swings instead of throwing.
+fn apply_lmb_melee(
+    on_foot: bool,
+    wheel_open: bool,
+    mb: u32,
+    enabled: bool,
+    unarmed: Option<bool>,
+    real_melee: Option<bool>,
+    buttons: &mut u32,
+    right_trigger: &mut f32,
+) {
+    if !enabled || !on_foot || wheel_open || mb & MB_LEFT == 0 || mb & MB_RIGHT != 0 {
+        return;
+    }
+    if real_melee == Some(true) {
+        *buttons |= X;
+        *right_trigger = 0.0;
+    } else if unarmed == Some(true) {
         *buttons |= X;
     }
 }
@@ -2954,11 +3093,9 @@ fn eval_buttons(
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    // At the wheel Shift leans forward, while Ctrl is kept free so B (back /
+    // exit phone / cancel) still works inside cars and boats matching the HUD prompt.
+    let lean_key = |vk: u8| matches!(vk, 0x10 | 0xA0 | 0xA1);
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -3060,7 +3197,9 @@ fn apply_driving_overrides(
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    let lean_fwd = on(0x10).max(if (mb & MB_X2) != 0 { 1.0 } else { 0.0 });
+    let lean_back = if (mb & MB_X1) != 0 { 1.0 } else { 0.0 };
+    *left_y = lean_fwd - lean_back;
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3237,6 +3376,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    let phone_open = crate::mousehook::is_phone_active();
+    let menu_open = crate::mousehook::is_menu_open() && !map_open;
 
     let mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
@@ -3273,7 +3414,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
+    // Disabled while driving so Mouse4/Mouse5 can lean bikes/cars cleanly.
+    let drag_ok = captured && !map_open && !driving;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
     // The mouse is on a stick now, not the direct camera.
@@ -3290,13 +3432,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
-
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
@@ -3305,6 +3440,48 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+
+    // Mouse wheel:
+    // - In menus or phone: Up/Down scrolls lists/apps like GTA5.
+    // - While aiming (holding RMB/LT) or holding Alt (binoculars): Up/Down zooms.
+    // - Otherwise: Left/Right cycles weapons.
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel_zoom = menu_open || phone_open || left_trigger > 0.5 || key_held(keys, 0x12);
+    if wheel > 0 {
+        buttons |= if wheel_zoom { UP } else { LEFT };
+    } else if wheel < 0 {
+        buttons |= if wheel_zoom { DOWN } else { RIGHT };
+    }
+
+    // GTA5-style context-aware UI overrides (menu / weapon wheel / phone):
+    // 1. Pause / Settings / Shop menus: Q = LB (prev tab), E = RB (next tab).
+    if menu_open {
+        if key_held(keys, b'Q') {
+            buttons &= !RIGHT_SHOULDER;
+            buttons |= LEFT_SHOULDER;
+        }
+        if key_held(keys, b'E') {
+            buttons &= !Y;
+            buttons |= RIGHT_SHOULDER;
+        }
+    }
+    // 2. Weapon / Item radial wheel: E switches between Weapons and Items (RB),
+    //    without triggering Y (armor/interact).
+    if wheel_open && key_held(keys, b'E') {
+        buttons &= !Y;
+        buttons |= RIGHT_SHOULDER;
+    }
+    // 3. In-game Phone: LMB = Select (A), RMB = Back/Exit (B), matching GTA5.
+    if phone_open && !wheel_open && !menu_open {
+        if mb & MB_LEFT != 0 {
+            buttons |= A;
+            right_trigger = 0.0;
+        }
+        if mb & MB_RIGHT != 0 {
+            buttons |= B;
+            left_trigger = 0.0;
+        }
+    }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -3357,8 +3534,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // aiming sensitivity. The weapon is read only when one of them is on.
     let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
     let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
-    let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
-    apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
+    let weapon_hash = if weapon_extras && on_foot { crate::vehicle::equipped_weapon_hash() } else { None };
+    let unarmed = weapon_hash.map(|h| h == 0xa271_9263);
+    let real_melee = weapon_hash.map(is_real_melee_weapon_hash);
+    apply_lmb_melee(
+        on_foot && !phone_open && !menu_open,
+        wheel_open,
+        mb,
+        LMB_MELEE.load(Ordering::Relaxed),
+        unarmed,
+        real_melee,
+        &mut buttons,
+        &mut right_trigger,
+    );
     ARMED_AIMING.store(
         on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
         Ordering::Relaxed,
@@ -3796,18 +3984,25 @@ mod tests {
 
     #[test]
     fn lmb_melee_only_on_foot_unarmed_and_when_on() {
-        let run = |on_foot, wheel, mb, enabled, unarmed| {
+        let run = |on_foot, wheel, mb, enabled, unarmed, real_melee| {
             let mut b = 0;
-            apply_lmb_melee(on_foot, wheel, mb, enabled, unarmed, &mut b);
-            b & X != 0
+            let mut rt = 1.0;
+            apply_lmb_melee(on_foot, wheel, mb, enabled, unarmed, real_melee, &mut b, &mut rt);
+            (b & X != 0, rt)
         };
-        assert!(run(true, false, MB_LEFT, true, Some(true)));
-        assert!(!run(true, false, MB_LEFT, false, Some(true)));
-        assert!(!run(true, false, MB_LEFT, true, Some(false)));
-        assert!(!run(true, false, MB_LEFT, true, None));
-        assert!(!run(false, false, MB_LEFT, true, Some(true)));
-        assert!(!run(true, true, MB_LEFT, true, Some(true)));
-        assert!(!run(true, false, MB_RIGHT, true, Some(true)));
+        // Unarmed bare LMB: punches (X) and keeps RT for minigames (nailing, drills)
+        assert_eq!(run(true, false, MB_LEFT, true, Some(true), Some(false)), (true, 1.0));
+        // Real melee weapon bare LMB: swings (X) and suppresses RT throw
+        assert_eq!(run(true, false, MB_LEFT, true, Some(false), Some(true)), (true, 0.0));
+        // RMB + LMB: throws cleanly without X
+        assert_eq!(run(true, false, MB_LEFT | MB_RIGHT, true, Some(true), Some(false)), (false, 1.0));
+        assert_eq!(run(true, false, MB_LEFT | MB_RIGHT, true, Some(false), Some(true)), (false, 1.0));
+        assert_eq!(run(true, false, MB_LEFT, false, Some(true), Some(false)), (false, 1.0));
+        assert_eq!(run(true, false, MB_LEFT, true, Some(false), Some(false)), (false, 1.0));
+        assert_eq!(run(true, false, MB_LEFT, true, None, None), (false, 1.0));
+        assert_eq!(run(false, false, MB_LEFT, true, Some(true), Some(false)), (false, 1.0));
+        assert_eq!(run(true, true, MB_LEFT, true, Some(true), Some(false)), (false, 1.0));
+        assert_eq!(run(true, false, MB_RIGHT, true, Some(true), Some(false)), (false, 1.0));
     }
 
     #[test]

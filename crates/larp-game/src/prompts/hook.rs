@@ -124,7 +124,19 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    original: Box<[u8]>,
+    redrawn: Option<&'static [u8]>,
+}
+
+/// Clears cached redrawn icon movies so subsequent UI loads redraw them with
+/// the latest key bindings.
+pub(super) fn invalidate_drawn() {
+    let mut kept = kept();
+    kept.drawn.clear();
+    kept.refused.clear();
+    for stored in &mut kept.stored {
+        stored.redrawn = None;
+    }
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
@@ -375,7 +387,12 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let Some(original) = (unsafe { copy_of(memory) }) else {
+        let mut kept = kept();
+        kept.stored.retain(|stored| stored.tag != memory.tag);
+        return;
+    };
+    let redrawn = redrawn(original.clone());
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some(redrawn) = redrawn else {
@@ -388,19 +405,31 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        original,
+        redrawn: Some(redrawn),
     });
 }
 
 /// The redrawn copy of the movie the store keeps at `memory`.
 fn served(memory: &InMemory) -> Option<&'static [u8]> {
-    kept()
-        .stored
-        .iter()
-        .find(|stored| {
+    let original = {
+        let kept = kept();
+        let entry = kept.stored.iter().find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
-        })
-        .map(|stored| stored.redrawn)
+        })?;
+        if let Some(movie) = entry.redrawn {
+            return Some(movie);
+        }
+        entry.original.clone()
+    };
+    let movie = redrawn(original)?;
+    let mut kept = kept();
+    if let Some(entry) = kept.stored.iter_mut().find(|stored| {
+        stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
+    }) {
+        entry.redrawn = Some(movie);
+    }
+    Some(movie)
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
