@@ -43,6 +43,7 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_PHONE: u32 = 0xc44a_10d7; // phone HUD overlay (from GTA6 1.0.2.1 HUD manager)
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -60,6 +61,8 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+static PHONE_ACTIVE_CACHED: AtomicBool = AtomicBool::new(false);
+static MENU_OPEN_CACHED: AtomicBool = AtomicBool::new(false);
 /// Mouse counts not yet given to the camera.
 static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
@@ -127,12 +130,53 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+/// Refreshes the cached radial-wheel, phone, and menu state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
+    let (open, phone, menu) = poll_hud_flags();
+    PHONE_ACTIVE_CACHED.store(phone, Ordering::Relaxed);
+    MENU_OPEN_CACHED.store(menu, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
     open
+}
+
+/// Whether the in-game phone HUD overlay (`0xc44a10d7`) is currently open.
+pub fn is_phone_active() -> bool {
+    PHONE_ACTIVE_CACHED.load(Ordering::Relaxed)
+}
+
+/// Whether a pause, frontend, settings, or shop menu is currently open.
+pub fn is_menu_open() -> bool {
+    MENU_OPEN_CACHED.load(Ordering::Relaxed)
+}
+
+fn poll_hud_flags() -> (bool, bool, bool) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return (false, false, false);
+    }
+    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    unsafe {
+        let paused_or_frontend = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0;
+        if paused_or_frontend {
+            return (false, false, true);
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+            {
+                return (false, false, true);
+            }
+            let wheel = hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            let phone = hud_comp_visible(base, entries, count, HUD_PHONE);
+            return (wheel, phone, false);
+        }
+    }
+    (false, false, false)
 }
 
 fn cached_radial_wheel_active() -> bool {
