@@ -181,7 +181,20 @@ struct Stored {
     tag: String,
     address: usize,
     len: usize,
+    original: Box<[u8]>,
     served: Vec<(Option<Style>, &'static [u8])>,
+}
+
+/// Clears cached redrawn icon movies so subsequent UI loads redraw them with
+/// the latest key bindings.
+pub(super) fn invalidate_drawn() {
+    let mut kept = kept();
+    kept.drawn.clear();
+    kept.refused.clear();
+    kept.combined.clear();
+    for stored in &mut kept.stored {
+        stored.served.clear();
+    }
 }
 
 /// A served copy of an icon movie, made once for each distinct original and
@@ -546,28 +559,12 @@ fn combined(
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let original = unsafe { copy_of(memory) };
-    let fonts = OnceCell::new();
-    let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
-    if let Some(original) = &original {
-        let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
-        for &style in styles() {
-            match self::redrawn(original, style, &fonts) {
-                Ok(Some(copy)) => redrawn.push((style, copy)),
-                Ok(None) => {}
-                // No other style makes it the icon movie.
-                Err(NotIconMovie) => break,
-            }
-        }
-        if !redrawn.is_empty() {
-            let own: &'static [u8] = own_movie(original);
-            let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
-            looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
-            for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
-            }
-        }
-    }
+    let Some(original) = (unsafe { copy_of(memory) }) else {
+        let mut kept = kept();
+        kept.stored.retain(|stored| stored.tag != memory.tag);
+        return;
+    };
+    let served = build_served(&original);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     if served.is_empty() {
@@ -580,8 +577,32 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
+        original,
         served,
     });
+}
+
+fn build_served(original: &[u8]) -> Vec<(Option<Style>, &'static [u8])> {
+    let fonts = OnceCell::new();
+    let mut served: Vec<(Option<Style>, &'static [u8])> = Vec::new();
+    let mut redrawn: Vec<(Style, &'static [u8])> = Vec::new();
+    for &style in styles() {
+        match self::redrawn(original, style, &fonts) {
+            Ok(Some(copy)) => redrawn.push((style, copy)),
+            Ok(None) => {}
+            // No other style makes it the icon movie.
+            Err(NotIconMovie) => break,
+        }
+    }
+    if !redrawn.is_empty() {
+        let own: &'static [u8] = own_movie(original);
+        let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
+        looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+        for &(base, base_movie) in &looks {
+            served.push((base, combined(original, base, base_movie, &looks)));
+        }
+    }
+    served
 }
 
 /// The title's own icon movie, kept for as long as it runs: once for each
@@ -602,13 +623,27 @@ fn own_movie(original: &[u8]) -> &'static [u8] {
 /// The copies served of the movie the store keeps at `memory`, one per look
 /// of its own icon classes.
 fn served(memory: &InMemory) -> Option<Vec<(Option<Style>, &'static [u8])>> {
-    kept()
-        .stored
-        .iter()
-        .find(|stored| {
+    let original = {
+        let kept = kept();
+        let entry = kept.stored.iter().find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
-        })
-        .map(|stored| stored.served.clone())
+        })?;
+        if !entry.served.is_empty() {
+            return Some(entry.served.clone());
+        }
+        entry.original.clone()
+    };
+    let copies = build_served(&original);
+    if copies.is_empty() {
+        return None;
+    }
+    let mut kept = kept();
+    if let Some(entry) = kept.stored.iter_mut().find(|stored| {
+        stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
+    }) {
+        entry.served = copies.clone();
+    }
+    Some(copies)
 }
 
 /// Answers a movie that loads the icon movie by name with our copy whose

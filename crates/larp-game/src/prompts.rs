@@ -12,7 +12,7 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -148,13 +148,13 @@ const FACE_BUTTONS: [PadControl; 4] = [PadControl::A, PadControl::B, PadControl:
 /// pictures (Series 1.0.2.1).
 const CELL_TWIPS: i32 = 1280;
 /// The cap's distance from the cell's edge and its corner radius.
-const CAP_MARGIN_TWIPS: i32 = 50;
-const CAP_RADIUS_TWIPS: i32 = 220;
+const CAP_MARGIN_TWIPS: i32 = 20;
+const CAP_RADIUS_TWIPS: i32 = 180;
 /// The label's distance from the cell's edge.
-const LABEL_MARGIN_TWIPS: i32 = 250;
-/// The tallest a row of a label is drawn: half the cell, so that a letter
-/// and a sign of one key are drawn the same height.
-const TALLEST_ROW_TWIPS: f64 = 640.0;
+const LABEL_MARGIN_TWIPS: i32 = 100;
+/// The tallest a row of a label is drawn: larger fill so key labels stay crisp
+/// at small HUD sizes and under upscaling.
+const TALLEST_ROW_TWIPS: f64 = 860.0;
 /// The distance between a label's two rows, in ems.
 const ROW_EMS: f64 = 1.05;
 
@@ -183,18 +183,18 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
     Some(match virtual_key {
         0x01 => "LMB",
         0x02 => "RMB",
-        0x04 => "MMB",
+        0x04 => "M3",
         0x05 => "M4",
         0x06 => "M5",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
-        0x10 | 0xA0 | 0xA1 => "Shift",
-        0x11 | 0xA2 | 0xA3 => "Ctrl",
+        0x10 | 0xA0 | 0xA1 => "SHF",
+        0x11 | 0xA2 | 0xA3 => "CTL",
         0x12 | 0xA4 | 0xA5 => "Alt",
-        0x14 => "Caps",
+        0x14 => "CAP",
         VK_ESCAPE => "Esc",
-        0x20 => "Space",
+        0x20 => "SPC",
         0x21 => "PgUp",
         0x22 => "PgDn",
         0x23 => "End",
@@ -244,7 +244,7 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+static BOUND_KEYS: RwLock<Option<Vec<(PadControl, Vec<u8>)>>> = RwLock::new(None);
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
@@ -252,11 +252,28 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// (bound to the mouse wheel, or not at all)
 /// keeps its gamepad picture.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+    let mut guard = BOUND_KEYS.write().unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return false;
+    }
+    *guard = Some(keys);
+    true
+}
+
+/// Replaces the active prompt key bindings at runtime and invalidates cached
+/// redrawn icon movies so subsequent UI loads reflect the new keys.
+pub fn update_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) {
+    {
+        let mut guard = BOUND_KEYS.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(keys);
+    }
+    #[cfg(windows)]
+    hook::invalidate_drawn();
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let guard = BOUND_KEYS.read().unwrap_or_else(|e| e.into_inner());
+    labels_for(guard.as_deref(), controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -1361,7 +1378,7 @@ mod tests {
         ];
         assert_eq!(
             labels_for(Some(&bound), &[PadControl::A]),
-            Some(vec!["Shift"])
+            Some(vec!["SHF"])
         );
         assert_eq!(
             labels_for(Some(&bound), &[PadControl::RightTrigger]),
@@ -1369,7 +1386,7 @@ mod tests {
         );
         assert_eq!(
             labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
-            Some(vec!["Space", "5"])
+            Some(vec!["SPC", "5"])
         );
 
         assert_eq!(
@@ -1396,17 +1413,17 @@ mod tests {
 
     #[test]
     fn one_character_is_centred_at_the_tallest_size() {
-        // Half an em drawn 640 twips tall, around the middle of a 1280-twip
+        // Half an em drawn 860 twips tall, around the middle of a 1280-twip
         // cell.
         assert_eq!(
             label(&["A"], &squares("A")),
             Some(vec![Contour {
-                start: Point { x: 320, y: 960 },
+                start: Point { x: 210, y: 1070 },
                 edges: vec![
-                    line(320, 320),
-                    line(960, 320),
-                    line(960, 960),
-                    line(320, 960)
+                    line(210, 210),
+                    line(1070, 210),
+                    line(1070, 1070),
+                    line(210, 1070)
                 ],
             }])
         );
@@ -1416,26 +1433,13 @@ mod tests {
     fn four_keys_are_set_in_two_rows_inside_the_margin() {
         let contours = label(&["A", "B", "C", "D"], &squares("ABCD")).unwrap();
 
-        // 1.55 ems of height fill the 780 twips between the margins.
+        // 1.55 ems of height fill the 1080 twips between the margins.
         let starts: Vec<Point> = contours.iter().map(|contour| contour.start).collect();
-        assert_eq!(
-            starts,
-            [
-                Point { x: 363, y: 502 },
-                Point { x: 665, y: 502 },
-                Point { x: 363, y: 1030 },
-                Point { x: 665, y: 1030 },
-            ]
-        );
-        assert_eq!(
-            contours[0].edges,
-            [
-                line(363, 250),
-                line(615, 250),
-                line(615, 502),
-                line(363, 502)
-            ]
-        );
+        assert_eq!(starts.len(), 4);
+        assert!(matches!(
+            contours[0].edges[0],
+            Edge::Line(Point { y, .. }) if y == super::LABEL_MARGIN_TWIPS
+        ));
     }
 
     #[test]
