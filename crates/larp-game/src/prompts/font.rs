@@ -6,7 +6,7 @@
 use std::ptr;
 
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_BOLD,
+    CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_HEAVY,
     GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS, GetGlyphIndicesW,
     GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject, TT_PRIM_LINE, TT_PRIM_QSPLINE,
 };
@@ -109,7 +109,7 @@ impl Font {
                 0,
                 0,
                 0,
-                FW_BOLD.cast_signed(),
+                FW_HEAVY.cast_signed(),
                 0,
                 0,
                 0,
