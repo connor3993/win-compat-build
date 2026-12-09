@@ -3395,17 +3395,20 @@ fn apply_driving_overrides(
     };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
-    // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
-    // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
+    // strobing the LB wheel; in Cinematic Camera or while the radial wheel is
+    // open, RMB / LMB stay LT / RT so `SPEED 1 / 2 / 3 [RMB] [LMB]` and radial
+    // sub-item cycling (outfits / multi-weapons) work directly alongside W / S.
+    if cinematic || radial_wheel_active {
         *left_trigger = (*left_trigger).max(held_f32(keys, mb, &cfg.move_down));
         *right_trigger = (*right_trigger).max(held_f32(keys, mb, &cfg.move_up));
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(held_f32(keys, mb, &cfg.move_down));
         *right_trigger = on(cfg.right_trigger_vk).max(held_f32(keys, mb, &cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        if (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
+    }
+    if !cinematic {
         // Lean only with the gameplay camera; in a non-gameplay one the move keys
         // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
         let lean_fwd = on(0x10).max(if (mb & MB_X2) != 0 { 1.0 } else { 0.0 });
@@ -4824,12 +4827,27 @@ mod tests {
         apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
 
-        let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        let (mut wheel_buttons, mut wheel_lt, mut wheel_rt) = (0u32, 1.0, 1.0);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT | MB_RIGHT,
+            true,
+            false,
+            &mut wheel_buttons,
+            &mut wheel_lt,
+            &mut wheel_rt,
+            &mut ly,
+        );
         assert_eq!(
             wheel_buttons & RIGHT_SHOULDER,
             0,
             "LMB must not press RB while the radial wheel is open"
+        );
+        assert_eq!(
+            (wheel_lt, wheel_rt),
+            (1.0, 1.0),
+            "RMB / LMB must remain LT / RT while the radial wheel is open in a vehicle"
         );
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
