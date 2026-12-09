@@ -1,0 +1,52 @@
+name: Build Custom Delusion LARP (Windows)
+
+on:
+  push:
+    branches:
+      - 'custom-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Custom Delusion larp.exe (Zero Shader Cache Impact)
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Enforce LF line endings for shader cache compatibility
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - name: Verify shader sources are pure LF
+        shell: python
+        run: |
+          import pathlib, sys
+          files = [pathlib.Path("crates/larp-gpu/src/shader_cache.rs")] + list(pathlib.Path("crates/larp-shader/src").rglob("*.rs"))
+          bad = [str(f) for f in files if b"\r\n" in f.read_bytes()]
+          if bad:
+              print("ERROR: CRLF found in shader sources:", bad)
+              sys.exit(1)
+          print(f"Verified {len(files)} shader source files are pure LF.")
+
+      - name: Check Rust toolchain
+        run: rustc --version && cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run mnk unit tests
+        run: cargo test -p larp-hle --lib mnk
+
+      - name: Build release larp.exe
+        run: cargo build --release --bin larp
+
+      - name: Upload larp.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-delusion-windows
+          path: target/release/larp.exe
+          retention-days: 14

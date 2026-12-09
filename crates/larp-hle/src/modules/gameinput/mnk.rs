@@ -40,8 +40,8 @@ fn is_mouse_button(vk: u8) -> bool {
 /// release is the real button-up.
 static LATCHED: AtomicU32 = AtomicU32::new(0);
 
-fn latched(vk: u8) -> bool {
-    LATCHED.load(Relaxed) & (1 << vk) != 0
+fn take_latched_reconciled(physical: u32) -> u32 {
+    LATCHED.fetch_and(physical, Relaxed)
 }
 
 /// Forgets every button: the focus is gone, so no button-up is coming.
@@ -467,6 +467,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         forget_buttons();
     }
     let swallowed = SWALLOWED.fetch_and(physical, Relaxed) & physical;
+    // Consume any sub-poll button-down latch once while clearing stale bits
+    // whose physical button is already up (recovers from dropped WM_*BUTTONUP).
+    let latched_now = take_latched_reconciled(physical);
     let ui_pad = super::menumouse::pad(ui, physical);
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
@@ -474,7 +477,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let held = |vk: u8| match vk {
         _ if ui != UiMode::None && (is_mouse_button(vk) || vk == WHEEL_UP || vk == WHEEL_DOWN) => false,
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && (latched(vk) || physical & (1 << vk) != 0),
+        _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && (latched_now | physical) & (1 << vk) != 0,
         _ => key_held(keys, vk),
     };
     let axes = b.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
@@ -635,5 +638,17 @@ mod package_bindings {
     fn the_shipped_bindings_parse() {
         let b = super::parse(include_str!("../../../../../package/bindings.ini")).expect("package/bindings.ini");
         assert!(b.aim.native && !b.buttons.is_empty() && !b.sprint.is_empty());
+    }
+
+    #[test]
+    fn latched_button_recovers_after_dropped_button_up() {
+        super::forget_buttons();
+        assert!(super::note_button(windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONDOWN, 0));
+        // First poll after a dropped WM_RBUTTONUP consumes the latch once and clears stale bit.
+        let first = super::take_latched_reconciled(0);
+        assert_ne!(first & (1 << 2), 0);
+        // Subsequent poll sees it cleanly cleared instead of stuck forever.
+        let second = super::take_latched_reconciled(0);
+        assert_eq!(second & (1 << 2), 0);
     }
 }
