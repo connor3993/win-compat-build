@@ -513,6 +513,47 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// Clears any tracked mouse button bits that Windows reports are no longer
+/// physically held (recovers immediately from missed `WM_*BUTTONUP` messages,
+/// such as an overlay/focus blip eating `WM_RBUTTONUP` while locking onto an NPC).
+/// Never sets bits that did not arrive through captured `WM_*BUTTONDOWN`.
+#[inline]
+fn reconcile_released_buttons(tracked: u32, phys_held: u32) -> u32 {
+    tracked & phys_held
+}
+
+fn os_physical_mouse_buttons() -> u32 {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let (vk_left, vk_right) = if swapped { (0x02, 0x01) } else { (0x01, 0x02) };
+        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+        let mut mask = 0u32;
+        if down(vk_left) {
+            mask |= MB_LEFT;
+        }
+        if down(vk_right) {
+            mask |= MB_RIGHT;
+        }
+        if down(0x04) {
+            mask |= MB_MIDDLE;
+        }
+        if down(0x05) {
+            mask |= MB_X1;
+        }
+        if down(0x06) {
+            mask |= MB_X2;
+        }
+        mask
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        !0u32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -3419,7 +3460,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let menu_open = crate::mousehook::is_menu_open() && !map_open;
 
     let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        let raw = MOUSE_BUTTONS.load(Ordering::Relaxed);
+        if raw != 0 {
+            let reconciled = reconcile_released_buttons(raw, os_physical_mouse_buttons());
+            if reconciled != raw {
+                MOUSE_BUTTONS.fetch_and(reconciled, Ordering::Relaxed);
+            }
+            reconciled
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -5630,5 +5680,15 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn reconcile_released_buttons_clears_stuck_rmb_without_inventing_presses() {
+        // Stuck RMB clears immediately when physical button is no longer held.
+        assert_eq!(reconcile_released_buttons(MB_RIGHT, 0), 0);
+        // If both LMB and RMB were tracked and RMB was physically released, only LMB remains.
+        assert_eq!(reconcile_released_buttons(MB_LEFT | MB_RIGHT, MB_LEFT), MB_LEFT);
+        // Physical button held without captured WM_*BUTTONDOWN never sets a tracked bit.
+        assert_eq!(reconcile_released_buttons(0, MB_LEFT | MB_RIGHT | MB_X1), 0);
     }
 }
