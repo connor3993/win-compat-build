@@ -3523,11 +3523,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     // Mouse wheel:
-    // - In menus or phone: Up/Down scrolls lists/apps like GTA5.
-    // - While aiming (holding RMB/LT) or holding Alt (binoculars): Up/Down zooms.
+    // - In pause/settings/shop menus: Up/Down scrolls lists vertically.
+    // - In phone: Scroll Up = D-Pad Left, Scroll Down = D-Pad Right (walks app grid naturally).
+    // - While aiming (holding RMB/LT) or holding Alt (binoculars) outside phone: Up/Down zooms.
     // - Otherwise: Left/Right cycles weapons.
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    let wheel_zoom = menu_open || phone_open || left_trigger > 0.5 || key_held(keys, 0x12);
+    let wheel_zoom = menu_open || (!phone_open && (left_trigger > 0.5 || key_held(keys, 0x12)));
     if wheel > 0 {
         buttons |= if wheel_zoom { UP } else { LEFT };
     } else if wheel < 0 {
@@ -3535,8 +3536,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     // GTA5-style context-aware UI overrides (menu / weapon wheel / phone):
-    // 1. Pause / Settings / Shop menus: Q = LB (prev tab), E = RB (next tab).
+    // 1. Pause / Settings / Shop menus: Q = LB (prev tab), E = RB (next tab);
+    //    suppress Tab -> LB so only Q/E switch tabs cleanly.
     if menu_open {
+        if key_held(keys, 0x09) {
+            buttons &= !LEFT_SHOULDER;
+        }
         if key_held(keys, b'Q') {
             buttons &= !RIGHT_SHOULDER;
             buttons |= LEFT_SHOULDER;
@@ -3546,11 +3551,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             buttons |= RIGHT_SHOULDER;
         }
     }
-    // 2. Weapon / Item radial wheel: E switches between Weapons and Items (RB),
-    //    without triggering Y (armor/interact).
-    if wheel_open && key_held(keys, b'E') {
-        buttons &= !Y;
-        buttons |= RIGHT_SHOULDER;
+    // 2. Weapon / Item radial wheel: ONLY E switches between Weapons and Items (RB);
+    //    suppress Q -> RB (cover) and E -> Y (interact) while the wheel is open.
+    if wheel_open {
+        if key_held(keys, b'Q') {
+            buttons &= !RIGHT_SHOULDER;
+        }
+        if key_held(keys, b'E') {
+            buttons &= !Y;
+            buttons |= RIGHT_SHOULDER;
+        }
     }
     // 3. In-game Phone: LMB = Select (A), RMB = Back/Exit (B), matching GTA5.
     if phone_open && !wheel_open && !menu_open {
