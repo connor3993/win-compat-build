@@ -2495,14 +2495,71 @@ fn os_post_cursor_sync(hwnd: usize) {
 }
 
 #[cfg(windows)]
-fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RawMousePacket {
+    dx: i32,
+    dy: i32,
+    buttons_down: u32,
+    buttons_up: u32,
+}
+
+/// Decodes Win32 `RAWMOUSE.usButtonFlags` into `MB_*` press/release bitmasks,
+/// honoring Windows primary/secondary button swap (`SM_SWAPBUTTON`).
+fn decode_raw_mouse_buttons(button_flags: u16, swapped: bool) -> (u32, u32) {
+    let (left_bit, right_bit) = if swapped {
+        (MB_RIGHT, MB_LEFT)
+    } else {
+        (MB_LEFT, MB_RIGHT)
+    };
+    let mut down = 0u32;
+    let mut up = 0u32;
+    if button_flags & 0x0001 != 0 {
+        down |= left_bit;
+    }
+    if button_flags & 0x0002 != 0 {
+        up |= left_bit;
+    }
+    if button_flags & 0x0004 != 0 {
+        down |= right_bit;
+    }
+    if button_flags & 0x0008 != 0 {
+        up |= right_bit;
+    }
+    if button_flags & 0x0010 != 0 {
+        down |= MB_MIDDLE;
+    }
+    if button_flags & 0x0020 != 0 {
+        up |= MB_MIDDLE;
+    }
+    if button_flags & 0x0040 != 0 {
+        down |= MB_X1;
+    }
+    if button_flags & 0x0080 != 0 {
+        up |= MB_X1;
+    }
+    if button_flags & 0x0100 != 0 {
+        down |= MB_X2;
+    }
+    if button_flags & 0x0200 != 0 {
+        up |= MB_X2;
+    }
+    (down, up)
+}
+
+#[cfg(windows)]
+fn os_raw_mouse_packet(lparam: isize) -> Option<RawMousePacket> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
-        return delta;
+        return delta.map(|(dx, dy)| RawMousePacket {
+            dx,
+            dy,
+            ..Default::default()
+        });
     }
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
     let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
     let mut size = size_of::<RAWINPUT>() as u32;
     let got = unsafe {
@@ -2522,10 +2579,24 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
         return None;
     }
     let m = unsafe { raw.data.mouse };
-    if (m.usFlags & 1) != 0 {
-        return None;
-    }
-    Some((m.lLastX, m.lLastY))
+    let button_flags = unsafe { m.Anonymous.Anonymous.usButtonFlags };
+    let (buttons_down, buttons_up) = if button_flags != 0 {
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        decode_raw_mouse_buttons(button_flags, swapped)
+    } else {
+        (0, 0)
+    };
+    let (dx, dy) = if (m.usFlags & 1) == 0 {
+        (m.lLastX, m.lLastY)
+    } else {
+        (0, 0)
+    };
+    Some(RawMousePacket {
+        dx,
+        dy,
+        buttons_down,
+        buttons_up,
+    })
 }
 
 #[cfg(windows)]
@@ -3054,16 +3125,24 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
-            if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
+            if let Some(pkt) = os_raw_mouse_packet(lparam) {
+                if !menu_open && !REBIND_CAPTURING.load(Ordering::Relaxed) {
+                    if pkt.buttons_down != 0 {
+                        MOUSE_BUTTONS.fetch_or(pkt.buttons_down, Ordering::Relaxed);
+                    }
+                    if pkt.buttons_up != 0 {
+                        MOUSE_BUTTONS.fetch_and(!pkt.buttons_up, Ordering::Relaxed);
+                    }
                 }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
+                // Relative motion
+                if pkt.dx != 0 || pkt.dy != 0 {
+                    RAW_DX.fetch_add(pkt.dx, Ordering::Relaxed);
+                    RAW_DY.fetch_add(pkt.dy, Ordering::Relaxed);
+                    crate::vehicle::note_mouse_motion();
+                    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+                    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                        crate::mousehook::add_motion(pkt.dx, pkt.dy);
+                    }
                 }
             }
             false
@@ -5672,5 +5751,15 @@ mod tests {
         assert_eq!(reconcile_released_buttons(MB_LEFT | MB_RIGHT, MB_LEFT), MB_LEFT);
         // Physical button held without captured WM_*BUTTONDOWN never sets a tracked bit.
         assert_eq!(reconcile_released_buttons(0, MB_LEFT | MB_RIGHT | MB_X1), 0);
+    }
+
+    #[test]
+    fn decode_raw_mouse_buttons_maps_all_buttons_and_respects_swap() {
+        assert_eq!(decode_raw_mouse_buttons(0x0001 | 0x0008, false), (MB_LEFT, MB_RIGHT));
+        assert_eq!(decode_raw_mouse_buttons(0x0001 | 0x0008, true), (MB_RIGHT, MB_LEFT));
+        assert_eq!(
+            decode_raw_mouse_buttons(0x0004 | 0x0010 | 0x0040 | 0x0200, false),
+            (MB_RIGHT | MB_MIDDLE | MB_X1, MB_X2)
+        );
     }
 }
