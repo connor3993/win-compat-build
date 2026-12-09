@@ -563,6 +563,47 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+/// Clears any tracked mouse button bits that Windows reports are no longer
+/// physically held (recovers immediately from missed `WM_*BUTTONUP` messages,
+/// such as an overlay/focus blip eating `WM_RBUTTONUP` while locking onto an NPC).
+/// Never sets bits that did not arrive through captured `WM_*BUTTONDOWN`.
+#[inline]
+fn reconcile_released_buttons(tracked: u32, phys_held: u32) -> u32 {
+    tracked & phys_held
+}
+
+fn os_physical_mouse_buttons() -> u32 {
+    #[cfg(all(windows, not(test)))]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let (vk_left, vk_right) = if swapped { (0x02, 0x01) } else { (0x01, 0x02) };
+        let down = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+        let mut mask = 0u32;
+        if down(vk_left) {
+            mask |= MB_LEFT;
+        }
+        if down(vk_right) {
+            mask |= MB_RIGHT;
+        }
+        if down(0x04) {
+            mask |= MB_MIDDLE;
+        }
+        if down(0x05) {
+            mask |= MB_X1;
+        }
+        if down(0x06) {
+            mask |= MB_X2;
+        }
+        mask
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        !0u32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -3534,7 +3575,19 @@ fn mouse_down(bit: u32) {
 fn polled_mouse_buttons(captured: bool) -> u32 {
     let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     if captured {
-        (state | state >> PRESSED_SHIFT) & HELD
+        let held = state & HELD;
+        let pressed = (state >> PRESSED_SHIFT) & HELD;
+        let reconciled_held = if held != 0 {
+            let r = reconcile_released_buttons(held, os_physical_mouse_buttons());
+            if r != held {
+                // Only clear released bits in HELD; keep any fresh PRESSED_SHIFT bits intact.
+                MOUSE_BUTTONS.fetch_and(r | !HELD, Ordering::Relaxed);
+            }
+            r
+        } else {
+            0
+        };
+        reconciled_held | pressed
     } else {
         0
     }
@@ -6196,5 +6249,15 @@ mod tests {
         discard_motion();
         assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
+    }
+
+    #[test]
+    fn reconcile_released_buttons_clears_stuck_rmb_without_inventing_presses() {
+        // Stuck RMB clears immediately when physical button is no longer held.
+        assert_eq!(reconcile_released_buttons(MB_RIGHT, 0), 0);
+        // If both LMB and RMB were tracked and RMB was physically released, only LMB remains.
+        assert_eq!(reconcile_released_buttons(MB_LEFT | MB_RIGHT, MB_LEFT), MB_LEFT);
+        // Physical button held without captured WM_*BUTTONDOWN never sets a tracked bit.
+        assert_eq!(reconcile_released_buttons(0, MB_LEFT | MB_RIGHT | MB_X1), 0);
     }
 }
