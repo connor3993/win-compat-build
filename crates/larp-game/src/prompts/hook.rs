@@ -17,7 +17,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, Style, font::Fonts};
+use super::{HookOffsets, PromptVariant, Refusal, Style, font::Fonts};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -25,8 +25,8 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
-const MOST_DRAWN: usize = 8;
+/// The most distinct icon movie variants redrawn in one run (Default/Wheel/Menu).
+const MOST_DRAWN: usize = 24;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -41,16 +41,20 @@ const STRING_TEXT_OFFSET_BYTES: usize = 12;
 #[derive(Clone, Copy, Debug)]
 struct UiString(usize);
 
-/// The start of what the UI runtime passes to describe the movie it wants:
-/// the kind of request and the movie's name. The parent's path follows, and
-/// is not read.
+/// What the UI runtime passes to describe the movie it wants:
+/// the kind of request, the movie's name, and the parent movie's path.
 #[repr(C)]
 struct Location {
     kind: u32,
     name: UiString,
+    parent: UiString,
 }
 
-const _: () = assert!(offset_of!(Location, kind) == 0 && offset_of!(Location, name) == 8);
+const _: () = assert!(
+    offset_of!(Location, kind) == 0
+        && offset_of!(Location, name) == 8
+        && offset_of!(Location, parent) == 16
+);
 
 /// The requests the hook acts on, by the kind the record names (seen in the
 /// title's requests while its first screen loads, Series 1.0.2.1).
@@ -113,9 +117,10 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// A movie the store handed over and our redrawn copy of it for a given variant.
 struct Drawn {
     original: Box<[u8]>,
+    variant: PromptVariant,
     redrawn: &'static [u8],
 }
 
@@ -134,18 +139,20 @@ pub(super) fn invalidate_drawn() {
     let mut kept = kept();
     kept.drawn.clear();
     kept.refused.clear();
+    kept.logged_parents.clear();
     for stored in &mut kept.stored {
         stored.redrawn = None;
     }
 }
 
-/// The redrawn movies, one per distinct original; icon movies that could
-/// not be redrawn; and where the store keeps each original. A redrawn movie
-/// is never freed: the title may read it for as long as it runs.
+/// The redrawn movies, one per distinct (original, variant); icon movies that
+/// could not be redrawn; and where the store keeps each original. A redrawn
+/// movie is never freed: the title may read it for as long as it runs.
 struct Kept {
     drawn: Vec<Drawn>,
     refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
+    logged_parents: Vec<String>,
 }
 
 /// Held only to look up or change an entry: never across a call into the
@@ -154,6 +161,7 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     drawn: Vec::new(),
     refused: Vec::new(),
     stored: Vec::new(),
+    logged_parents: Vec::new(),
 });
 
 fn kept() -> MutexGuard<'static, Kept> {
@@ -237,14 +245,39 @@ impl<'a> InMemory<'a> {
     }
 }
 
-/// The address text for one of our movies, tagged with the name the movie
-/// was asked for by. With the store's own tag in the text instead, the
-/// title's screen stayed black (Series 1.0.2.1, measured).
-fn address_text(movie: &[u8], name: &str) -> Option<CString> {
+/// Picks the keycap variant for the parent UI movie loading the icon movie.
+fn classify_parent(parent: &str) -> PromptVariant {
+    let lower = parent.to_ascii_lowercase();
+    if lower.contains("quick_select")
+        || lower.contains("weapon_wheel")
+        || lower.contains("radial")
+        || lower.contains("wheel")
+    {
+        PromptVariant::Wheel
+    } else if !lower.contains("phone")
+        && (lower.contains("pause")
+            || lower.contains("setting")
+            || lower.contains("shop")
+            || lower.contains("store")
+            || lower.contains("frontend")
+            || lower.contains("fe_")
+            || lower.contains("menu"))
+    {
+        PromptVariant::Menu
+    } else {
+        PromptVariant::Default
+    }
+}
+
+/// The address text for one of our movies, tagged with the variant and name
+/// the movie was asked for by. With the store's own tag in the text instead,
+/// the title's screen stayed black (Series 1.0.2.1, measured).
+fn address_text(movie: &[u8], name: &str, variant: PromptVariant) -> Option<CString> {
     CString::new(format!(
-        "memory:${:016X},{},0:darner:{name}",
+        "memory:${:016X},{},0:{}{name}",
         movie.as_ptr().addr(),
-        movie.len()
+        movie.len(),
+        variant.tag_prefix(),
     ))
     .ok()
 }
@@ -271,7 +304,7 @@ impl UiText {
     /// `string` is a live UI runtime string that no other thread changes.
     unsafe fn read(string: UiString) -> Option<Self> {
         let block = string.0 & !STRING_FLAG_MASK;
-        if block == 0 {
+        if block < 0x1_0000 || (block >> 47) != 0 {
             return None;
         }
         let from = block.checked_add(STRING_TEXT_OFFSET_BYTES)? as *const u8;
@@ -317,14 +350,14 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
+/// The redrawn copy of `original` for `variant`, drawn once per distinct pair.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(original: Box<[u8]>, variant: PromptVariant) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
+            .find(|drawn| drawn.variant == variant && drawn.original == original)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -344,7 +377,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
+    let warning = match style.redraw_variant(&original, &glyph, variant) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
@@ -352,11 +385,16 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
                 return Some(redrawn);
             }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn {
+                original,
+                variant,
+                redrawn,
+            });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
                     bytes = redrawn.len(),
+                    ?variant,
                     "prompts: key caps drawn into the icon movie"
                 ),
                 Style::PlayStation => tracing::info!(
@@ -392,7 +430,7 @@ unsafe fn keep(memory: &InMemory) {
         kept.stored.retain(|stored| stored.tag != memory.tag);
         return;
     };
-    let redrawn = redrawn(original.clone());
+    let redrawn = redrawn(original.clone(), PromptVariant::Default);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
     let Some(redrawn) = redrawn else {
@@ -410,42 +448,58 @@ unsafe fn keep(memory: &InMemory) {
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
+/// The redrawn copy of the movie the store keeps at `memory` for `variant`.
+fn served(memory: &InMemory, variant: PromptVariant) -> Option<&'static [u8]> {
     let original = {
         let kept = kept();
         let entry = kept.stored.iter().find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })?;
-        if let Some(movie) = entry.redrawn {
+        if variant == PromptVariant::Default
+            && let Some(movie) = entry.redrawn
+        {
             return Some(movie);
         }
         entry.original.clone()
     };
-    let movie = redrawn(original)?;
-    let mut kept = kept();
-    if let Some(entry) = kept.stored.iter_mut().find(|stored| {
-        stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
-    }) {
-        entry.redrawn = Some(movie);
+    let movie = redrawn(original, variant)?;
+    if variant == PromptVariant::Default {
+        let mut kept = kept();
+        if let Some(entry) = kept.stored.iter_mut().find(|stored| {
+            stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
+        }) {
+            entry.redrawn = Some(movie);
+        }
     }
     Some(movie)
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
-fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+fn serve(title: &Title, out: *mut UiString, name: UiString, parent: UiString, memory: &InMemory) {
+    // SAFETY: the parent path in the caller's record, owned by the caller.
+    let parent_text = unsafe { UiText::read(parent) };
+    let parent_str = parent_text.as_ref().map(UiText::as_str).unwrap_or("");
+    let variant = classify_parent(parent_str);
+    let Some(movie) = served(memory, variant) else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
     let Some(text) =
-        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
+        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str(), variant))
     else {
         return;
     };
     // SAFETY: the title's own string assignment on the answer string, the
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
+    if !parent_str.is_empty() {
+        let mut kept = kept();
+        if kept.logged_parents.len() < 64 && !kept.logged_parents.iter().any(|p| p == parent_str) {
+            kept.logged_parents.push(parent_str.to_owned());
+            drop(kept);
+            tracing::info!(parent = %parent_str, ?variant, "prompts: icon movie served to parent");
+        }
+    }
     if !SERVED.swap(true, Ordering::Relaxed) {
         match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
             Style::KeyCaps => {
@@ -475,7 +529,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     }
     // SAFETY: the caller's record and its answer string, which the caller
     // owns for this call.
-    let (Location { kind, name }, answer) =
+    let (Location { kind, name, parent }, answer) =
         unsafe { (location.read_unaligned(), out.read_unaligned()) };
     let Ok(request) = Request::try_from(kind) else {
         return;
@@ -490,7 +544,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
         Request::HandedOver => unsafe { keep(&memory) },
-        Request::LoadedByAMovie => serve(title, out, name, &memory),
+        Request::LoadedByAMovie => serve(title, out, name, parent, &memory),
     }
 }
 
@@ -499,10 +553,11 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
+    use super::super::PromptVariant;
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
-        UiString, UiText, address_text, movie_address,
+        UiString, UiText, address_text, classify_parent, movie_address,
     };
 
     /// A UI runtime string block: twelve bytes of header, then the text and
@@ -554,7 +609,7 @@ mod tests {
     fn our_address_text_parses_back_to_our_movie() {
         let movie = [1u8; 9];
 
-        let text = address_text(&movie, "our.movie").unwrap();
+        let text = address_text(&movie, "our.movie", PromptVariant::Default).unwrap();
 
         assert_eq!(
             InMemory::parse(text.to_str().unwrap()),
@@ -564,6 +619,26 @@ mod tests {
                 tag: "darner:our.movie",
             })
         );
+        let wheel = address_text(&movie, "our.movie", PromptVariant::Wheel).unwrap();
+        assert_eq!(
+            InMemory::parse(wheel.to_str().unwrap()).unwrap().tag,
+            "darner:wheel:our.movie"
+        );
+        let menu = address_text(&movie, "our.movie", PromptVariant::Menu).unwrap();
+        assert_eq!(
+            InMemory::parse(menu.to_str().unwrap()).unwrap().tag,
+            "darner:menu:our.movie"
+        );
+    }
+
+    #[test]
+    fn classify_parent_picks_wheel_and_menu_variants() {
+        assert_eq!(classify_parent("memory:$1,2,0:hud_quick_select"), PromptVariant::Wheel);
+        assert_eq!(classify_parent("sf:/weapon_wheel.gfx"), PromptVariant::Wheel);
+        assert_eq!(classify_parent("memory:$1,2,0:pause_menu"), PromptVariant::Menu);
+        assert_eq!(classify_parent("memory:$1,2,0:shop_menu"), PromptVariant::Menu);
+        assert_eq!(classify_parent("memory:$1,2,0:phone_ui"), PromptVariant::Default);
+        assert_eq!(classify_parent("memory:$1,2,0:hud_reticle"), PromptVariant::Default);
     }
 
     #[test]
@@ -634,6 +709,7 @@ mod tests {
         let location = Location {
             kind,
             name: string(name),
+            parent: UiString(0),
         };
         let mut out = UiString(0);
         movie_address(

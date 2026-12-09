@@ -36,19 +36,47 @@ pub enum Style {
     PlayStation,
 }
 
+/// Context-specific keycap variant for movies that remap shoulder tabs
+/// (e.g. Weapon Wheel `RB = E` and Pause/Settings/Shop Menus `LB = Q, RB = E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PromptVariant {
+    Default,
+    Wheel,
+    Menu,
+}
+
+impl PromptVariant {
+    pub(crate) fn overrides(self) -> &'static [(PadControl, u8)] {
+        match self {
+            Self::Default => &[],
+            Self::Wheel => &[(PadControl::RightShoulder, b'E')],
+            Self::Menu => &[(PadControl::LeftShoulder, b'Q'), (PadControl::RightShoulder, b'E')],
+        }
+    }
+
+    pub(crate) fn tag_prefix(self) -> &'static str {
+        match self {
+            Self::Default => "darner:",
+            Self::Wheel => "darner:wheel:",
+            Self::Menu => "darner:menu:",
+        }
+    }
+}
+
 impl Style {
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
         not(windows),
         expect(dead_code, reason = "only the Windows hook redraws the movie")
     )]
-    pub(crate) fn redraw(
+    pub(crate) fn redraw_variant(
         self,
         movie: &[u8],
         glyph: &dyn Fn(char) -> Option<Glyph>,
+        variant: PromptVariant,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
-            Self::KeyCaps => key_caps(movie, glyph),
+            Self::KeyCaps => key_caps_with_overrides(movie, glyph, variant.overrides()),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
@@ -264,26 +292,43 @@ pub fn update_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) {
     hook::invalidate_drawn();
 }
 
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
+fn input_labels(
+    controls: &[PadControl],
+    overrides: &[(PadControl, u8)],
+) -> Option<Vec<&'static str>> {
     let guard = BOUND_KEYS.read().unwrap_or_else(|e| e.into_inner());
-    labels_for(guard.as_deref(), controls)
+    labels_for_with_overrides(guard.as_deref(), controls, overrides)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
+#[cfg_attr(not(test), expect(dead_code, reason = "delegated via labels_for_with_overrides"))]
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
+    labels_for_with_overrides(bound, controls, &[])
+}
+
+fn labels_for_with_overrides(
+    bound: Option<&[(PadControl, Vec<u8>)]>,
+    controls: &[PadControl],
+    overrides: &[(PadControl, u8)],
+) -> Option<Vec<&'static str>> {
     controls
         .iter()
-        .map(|&control| match bound {
-            Some(bound) => bound
-                .iter()
-                .filter(|(bound_to, _)| *bound_to == control)
-                .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+        .map(|&control| {
+            if let Some(&(_, vk)) = overrides.iter().find(|&&(c, _)| c == control) {
+                return key_label(vk);
+            }
+            match bound {
+                Some(bound) => bound
+                    .iter()
+                    .filter(|(bound_to, _)| *bound_to == control)
+                    .flat_map(|(_, keys)| keys)
+                    .find_map(|&key| key_label(key)),
+                None => key_label(fallback_key(control)),
+            }
         })
         .collect()
 }
@@ -519,13 +564,25 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
+    key_caps_with_overrides(movie, glyph, &[])
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws key caps")
+)]
+pub(crate) fn key_caps_with_overrides(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+    overrides: &[(PadControl, u8)],
+) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|&(number, _)| input_labels(controls(number)?, overrides))
         .flatten()
         .flat_map(str::chars)
     {
@@ -542,7 +599,7 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(keys) = controls(*number).and_then(|c| input_labels(c, overrides)) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
