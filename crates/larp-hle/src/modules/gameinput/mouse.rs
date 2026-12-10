@@ -3231,9 +3231,9 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
-/// Shift / Ctrl (either side): the lean keys at the wheel.
+/// Shift (either side): forward lean key at the wheel (Ctrl stays free for B).
 fn is_lean_key(vk: u8) -> bool {
-    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
 }
 
 /// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
@@ -3257,7 +3257,7 @@ fn eval_buttons(
     let in_vehicle = driving && !lb_key_held(cfg, keys, mb);
     // At the wheel Shift leans forward, while Ctrl is kept free so B (back /
     // exit phone / cancel / duck) still works inside cars and boats matching the HUD prompt.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0xA0 | 0xA1);
+    let lean_key = is_lean_key;
     let lean_active = driving && !cinematic;
     let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
@@ -4084,10 +4084,13 @@ mod tests {
             let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
             apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
-            // With the gameplay camera Ctrl still only leans.
+            // In our custom layout Ctrl stays B (duck / back / exit phone) even in
+            // the gameplay camera; Mouse4 / Mouse5 handle lean back / forward.
             let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
-            assert_eq!(buttons, 0);
+            assert_eq!(buttons, B);
             apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, 0.0);
+            apply_driving_overrides(&b, &[], MB_X1, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, -1.0);
         }
         assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
