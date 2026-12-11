@@ -3766,6 +3766,58 @@ fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool
     )
 }
 
+/// Tracks whether the in-game phone is on its Home app grid (`depth == 0`,
+/// where the wheel walks apps Left/Right) or inside a sub-screen like Contacts /
+/// Notifications / Messages (`depth > 0`, where the wheel scrolls lists Up/Down).
+struct PhoneNavTracker {
+    depth: u8,
+    was_open: bool,
+    was_select: bool,
+    was_back: bool,
+    was_notif: bool,
+}
+
+impl PhoneNavTracker {
+    const fn new() -> Self {
+        Self {
+            depth: 0,
+            was_open: false,
+            was_select: false,
+            was_back: false,
+            was_notif: false,
+        }
+    }
+
+    fn update(&mut self, phone_open: bool, select: bool, back: bool, notif: bool) -> bool {
+        if !phone_open {
+            self.depth = 0;
+            self.was_open = false;
+            self.was_select = false;
+            self.was_back = false;
+            self.was_notif = false;
+            return false;
+        }
+        if !self.was_open {
+            self.depth = 0;
+            self.was_open = true;
+            self.was_select = select;
+            self.was_back = back;
+            self.was_notif = notif;
+            return false;
+        }
+        if (select && !self.was_select) || (self.depth == 0 && notif && !self.was_notif) {
+            self.depth = self.depth.saturating_add(1).min(8);
+        }
+        if back && !self.was_back {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        self.was_select = select;
+        self.was_back = back;
+        self.was_notif = notif;
+        self.depth > 0
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3838,19 +3890,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    // Mouse wheel:
-    // - In pause/settings/shop menus: Up/Down scrolls lists vertically.
-    // - In phone: Scroll Up = D-Pad Left, Scroll Down = D-Pad Right (walks app grid naturally).
-    // - While aiming (holding RMB/LT) or holding Alt (binoculars) outside phone: Up/Down zooms.
-    // - Otherwise: Left/Right cycles weapons.
-    let wheel = wheel_press();
-    let wheel_zoom = menu_open || (!phone_open && (left_trigger > 0.5 || key_held(keys, 0x12)));
-    if wheel > 0 {
-        buttons |= if wheel_zoom { UP } else { LEFT };
-    } else if wheel < 0 {
-        buttons |= if wheel_zoom { DOWN } else { RIGHT };
-    }
-
     // GTA5-style context-aware UI overrides (menu / weapon wheel / phone):
     // 1. Pause / Settings / Shop menus: Q = LB (prev tab), E = RB (next tab);
     //    suppress Tab -> LB so only Q/E switch tabs cleanly.
@@ -3879,7 +3918,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
     // 3. In-game Phone: LMB = Select (A), RMB = Back/Exit (B), matching GTA5.
-    if phone_open && !wheel_open && !menu_open {
+    let phone_active = phone_open && !wheel_open && !menu_open;
+    if phone_active {
         if mb & MB_LEFT != 0 {
             buttons |= A;
             right_trigger = 0.0;
@@ -3888,6 +3928,33 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             buttons |= B;
             left_trigger = 0.0;
         }
+    }
+    let phone_in_app = {
+        static PHONE_NAV: Mutex<PhoneNavTracker> = Mutex::new(PhoneNavTracker::new());
+        let mut nav = PHONE_NAV.lock().unwrap_or_else(|e| e.into_inner());
+        nav.update(
+            phone_active,
+            (buttons & A) != 0,
+            (buttons & B) != 0,
+            (buttons & X) != 0,
+        )
+    };
+    // Mouse wheel:
+    // - In pause/settings/shop menus: Up/Down scrolls lists vertically.
+    // - In phone home grid: Scroll Up/Down = D-Pad Left/Right; inside a phone app
+    //   (Contacts/Notifications/Messages, tracked via A/X enter & B back, or Shift override):
+    //   Scroll Up/Down = D-Pad Up/Down.
+    // - While aiming (holding RMB/LT) or holding Alt (binoculars) outside phone: Up/Down zooms.
+    // - Otherwise: Left/Right cycles weapons.
+    let wheel = wheel_press();
+    let phone_vertical = phone_in_app ^ key_held(keys, 0x10);
+    let wheel_vertical = menu_open
+        || (phone_active && phone_vertical)
+        || (!phone_open && (left_trigger > 0.5 || key_held(keys, 0x12)));
+    if wheel > 0 {
+        buttons |= if wheel_vertical { UP } else { LEFT };
+    } else if wheel < 0 {
+        buttons |= if wheel_vertical { DOWN } else { RIGHT };
     }
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
@@ -6442,5 +6509,28 @@ mod tests {
         assert!(!left_stick_mouse_held(&cfg, &[], MB_X2, true, false));
         assert_eq!(mouse_stick_holds(&cfg, &[], MB_X2, true, true, false), (true, false, false));
         assert_eq!(mouse_stick_holds(&cfg, &[ks(0xA4)], 0, true, true, false), (true, false, false));
+    }
+
+    #[test]
+    fn phone_nav_tracker_switches_between_home_grid_and_vertical_app_lists() {
+        let mut nav = PhoneNavTracker::new();
+        // Phone opens on home grid -> horizontal scroll (false).
+        assert!(!nav.update(true, false, false, false));
+        // Holding LMB enters Contacts (rising edge only even across multiple polls).
+        assert!(nav.update(true, true, false, false));
+        assert!(nav.update(true, true, false, false));
+        assert!(nav.update(true, false, false, false));
+        // Entering a deeper sub-list increments to depth 2; one Back returns to depth 1 (still vertical).
+        assert!(nav.update(true, true, false, false));
+        assert!(nav.update(true, false, true, false));
+        assert!(nav.update(true, false, false, false));
+        // Second Back returns to home grid -> horizontal scroll (false).
+        assert!(!nav.update(true, false, true, false));
+        assert!(!nav.update(true, false, false, false));
+        // Opening Notifications via X/R on home grid also enters vertical scroll mode.
+        assert!(nav.update(true, false, false, true));
+        // Closing the phone resets cleanly to depth 0.
+        assert!(!nav.update(false, false, false, false));
+        assert!(!nav.update(true, false, false, false));
     }
 }
