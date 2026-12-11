@@ -3829,8 +3829,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
     let phone_open = crate::mousehook::is_phone_active();
-    let menu_open = crate::mousehook::is_menu_open() && !map_open;
-    larp_game::prompts::set_live_variant(wheel_open, menu_open);
+    let raw_menu_open = crate::mousehook::is_menu_open();
+    let menu_open = raw_menu_open && !map_open;
+    let tab_menu_open = raw_menu_open || map_open;
+    larp_game::prompts::set_live_variant(wheel_open, tab_menu_open);
 
     let mb = polled_mouse_buttons(captured);
 
@@ -3891,9 +3893,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     // GTA5-style context-aware UI overrides (menu / weapon wheel / phone):
-    // 1. Pause / Settings / Shop menus: Q = LB (prev tab), E = RB (next tab);
+    // 1. Pause / Settings / Shop / Map menus: Q = LB (prev tab), E = RB (next tab);
     //    suppress Tab -> LB so only Q/E switch tabs cleanly.
-    if menu_open {
+    if tab_menu_open {
         if key_held(keys, 0x09) {
             buttons &= !LEFT_SHOULDER;
         }
@@ -3918,7 +3920,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
     // 3. In-game Phone: LMB = Select (A), RMB = Back/Exit (B), matching GTA5.
-    let phone_active = phone_open && !wheel_open && !menu_open;
+    let phone_active = phone_open && !wheel_open && !tab_menu_open;
     if phone_active {
         if mb & MB_LEFT != 0 {
             buttons |= A;
