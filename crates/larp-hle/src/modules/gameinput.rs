@@ -31,7 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-pub(crate) mod mouse;
+pub mod mouse;
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
