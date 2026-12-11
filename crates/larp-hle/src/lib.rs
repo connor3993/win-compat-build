@@ -12,12 +12,15 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 mod host;
+pub mod inputnames;
+pub mod mapmouse;
 pub mod modules;
-pub mod mouselook;
+pub mod mousehook;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
@@ -92,4 +95,15 @@ impl ImportResolver for HleResolver {
             None => Resolution::Missing,
         }
     }
+}
+
+/// Logs an unmatched return-address stack slot and terminates the process cleanly.
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = format!(
+        "larp: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        std::thread::current().name().unwrap_or("?")
+    );
+    tracing::error!("{text}");
+    larp_loader::log_crash(&text);
+    std::process::abort();
 }

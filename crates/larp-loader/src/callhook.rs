@@ -105,6 +105,9 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
         bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
     }
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), page as _, code.len());
+    }
     Ok(page as usize)
 }
 

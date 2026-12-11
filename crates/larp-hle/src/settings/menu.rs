@@ -5,12 +5,25 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use super::{Pick, QUEUED, State, file, save, state};
+
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the F10 settings overlay is currently open (or swallowing input after closing).
+pub fn is_open() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_menu_open_for_test(open: bool) {
+    OPEN.store(open, Ordering::Relaxed);
+}
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -84,6 +97,7 @@ fn pick(index: usize) -> Pick {
 pub fn input(held: u32, anything: bool) -> bool {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
+        OPEN.store(false, Ordering::Relaxed);
         return false;
     };
     let pressed = held & !s.menu.held;
@@ -96,6 +110,7 @@ pub fn input(held: u32, anything: bool) -> bool {
             s.menu.swallow_until = None;
             show(s);
         }
+        OPEN.store(true, Ordering::Relaxed);
         return true;
     }
     if !s.menu.open {
@@ -103,9 +118,11 @@ pub fn input(held: u32, anything: bool) -> bool {
             && anything
             && Instant::now() < until
         {
+            OPEN.store(true, Ordering::Relaxed);
             return true;
         }
         s.menu.swallow_until = None;
+        OPEN.store(false, Ordering::Relaxed);
         return false;
     }
     let now = Instant::now();
@@ -128,6 +145,7 @@ pub fn input(held: u32, anything: bool) -> bool {
             show(s);
         }
     }
+    OPEN.store(true, Ordering::Relaxed);
     true
 }
 
