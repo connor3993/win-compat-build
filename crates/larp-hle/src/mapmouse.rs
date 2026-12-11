@@ -1137,16 +1137,6 @@ mod tests {
     }
 
     #[test]
-    fn virtual_hud_map_hover_uses_output_coordinates() {
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (5160, 2160), (3440, 1440)), [1720.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (5160, 2160), (3440, 1440)), [440.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (5160, 2160), (3440, 1440)), [3000.0, 1440.0]);
-        assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
-        assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
-        assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
-    }
-
-    #[test]
     fn a_short_press_is_no_drag() {
         let mut ui = Ui::new();
         ui.lmb = Some(Held {

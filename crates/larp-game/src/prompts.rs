@@ -1778,6 +1778,7 @@ mod tests {
     #[test]
     fn wheel_menu_and_cinematic_variants_override_shoulders_and_triggers() {
         use larp_core::pad::PadControl as C;
+        use super::{PromptVariant, labels_for_with_overrides};
 
         let bound = vec![
             (C::LeftShoulder, vec![0x09]),

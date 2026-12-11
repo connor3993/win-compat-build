@@ -3413,7 +3413,7 @@ fn eval_buttons(
     mb: u32,
     driving: bool,
     cinematic: bool,
-    direct_active: bool,
+    _direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action

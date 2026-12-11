@@ -32,7 +32,6 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub(crate) mod mouse;
-pub(crate) use mouse::aim_settings;
 
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
@@ -775,7 +774,7 @@ impl Hub {
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
         }
-        let blocked = menu::is_open() || larp_gpu::pipeline::holding_input();
+        let blocked = crate::settings::is_open() || larp_gpu::pipeline::holding_input();
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
         if blocked || crate::settings::is_open() {
             mouse::discard_motion();
