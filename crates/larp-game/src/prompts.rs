@@ -39,21 +39,30 @@ pub enum Style {
     PlayStation,
 }
 
-/// Context-specific keycap variant for movies that remap shoulder tabs
-/// (e.g. Weapon Wheel `RB = E` and Pause/Settings/Shop Menus `LB = Q, RB = E`).
+/// Context-specific keycap variant for movies that remap shoulder tabs or
+/// horizontal left/right trigger prompts (`LMB` left, `RMB` right).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PromptVariant {
     Default,
     Wheel,
     Menu,
+    Cinematic,
 }
 
 impl PromptVariant {
     pub(crate) fn overrides(self) -> &'static [(PadControl, u8)] {
         match self {
             Self::Default => &[],
-            Self::Wheel => &[(PadControl::RightShoulder, b'E')],
+            Self::Wheel => &[
+                (PadControl::RightShoulder, b'E'),
+                (PadControl::LeftTrigger, 0x01),
+                (PadControl::RightTrigger, 0x02),
+            ],
             Self::Menu => &[(PadControl::LeftShoulder, b'Q'), (PadControl::RightShoulder, b'E')],
+            Self::Cinematic => &[
+                (PadControl::LeftTrigger, 0x01),
+                (PadControl::RightTrigger, 0x02),
+            ],
         }
     }
 
@@ -62,24 +71,37 @@ impl PromptVariant {
             Self::Default => "darner:",
             Self::Wheel => "darner:wheel:",
             Self::Menu => "darner:menu:",
+            Self::Cinematic => "darner:cinematic:",
         }
     }
 }
 
 static LIVE_VARIANT: AtomicU8 = AtomicU8::new(0);
 
-/// Updates the live keycap context (`Default`, `Wheel`, or `Menu`) so
-/// `LIVE_LINKAGE` icons (`LB` / `RB`) switch frame-by-frame without reloading
-/// the icon movie.
-pub fn set_live_variant(wheel_open: bool, menu_open: bool) {
+/// Updates the live keycap context (`Default`, `Wheel`, `Menu`, or `Cinematic`) so
+/// `LIVE_LINKAGE` icons (`LB` / `RB` / `LT` / `RT`) switch frame-by-frame without
+/// reloading the icon movie.
+pub fn set_live_variant(wheel_open: bool, menu_open: bool, cinematic: bool) {
     let code = if wheel_open {
         1
     } else if menu_open {
         2
+    } else if cinematic {
+        3
     } else {
         0
     };
-    LIVE_VARIANT.store(code, Ordering::Relaxed);
+    let prev = LIVE_VARIANT.swap(code, Ordering::Relaxed);
+    if prev != code {
+        tracing::info!(
+            prev,
+            next = code,
+            wheel_open,
+            menu_open,
+            cinematic,
+            "prompts: live HUD variant changed"
+        );
+    }
 }
 
 #[cfg_attr(
@@ -90,6 +112,7 @@ pub(crate) fn live_variant() -> PromptVariant {
     match LIVE_VARIANT.load(Ordering::Relaxed) {
         1 => PromptVariant::Wheel,
         2 => PromptVariant::Menu,
+        3 => PromptVariant::Cinematic,
         _ => PromptVariant::Default,
     }
 }
@@ -688,6 +711,7 @@ pub(crate) fn alternate_platform_for(style: Option<Style>, variant: PromptVarian
         (Some(Style::KeyCaps), PromptVariant::Default) => b"platform_keys",
         (Some(Style::KeyCaps), PromptVariant::Wheel) => b"platform_keys_w",
         (Some(Style::KeyCaps), PromptVariant::Menu) => b"platform_keys_m",
+        (Some(Style::KeyCaps), PromptVariant::Cinematic) => b"platform_keys_c",
         (Some(Style::PlayStation), _) => b"platform_ps5x",
     }
 }
@@ -695,12 +719,13 @@ pub(crate) fn alternate_platform_for(style: Option<Style>, variant: PromptVarian
 pub(crate) type LookKey = (Option<Style>, PromptVariant);
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [LookKey; 5] = [
+pub(crate) const LOOKS: [LookKey; 6] = [
     (None, PromptVariant::Default),
     (Some(Style::KeyCaps), PromptVariant::Default),
     (Some(Style::PlayStation), PromptVariant::Default),
     (Some(Style::KeyCaps), PromptVariant::Wheel),
     (Some(Style::KeyCaps), PromptVariant::Menu),
+    (Some(Style::KeyCaps), PromptVariant::Cinematic),
 ];
 
 /// The package prefix of the live icon classes, which show every look and
@@ -712,12 +737,13 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
-pub(crate) const LOOK_MARKERS: [&[u8]; 5] = [
+pub(crate) const LOOK_MARKERS: [&[u8]; 6] = [
     b"larp_look.L0",
     b"larp_look.L1",
     b"larp_look.L2",
     b"larp_look.L3",
     b"larp_look.L4",
+    b"larp_look.L5",
 ];
 
 /// The base of the live icon classes.
@@ -772,7 +798,9 @@ fn live_classes(
         abc.qname(b"", b"larpLook2"),
         abc.qname(b"", b"larpLook3"),
         abc.qname(b"", b"larpLook4"),
+        abc.qname(b"", b"larpLook5"),
     ];
+    let fn_slot = abc.qname(b"", b"larpFn");
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -784,8 +812,9 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, keys_wheel, keys_menu): an instance of each,
-    // added as children; the frame handler runs now and on every frame (a weak listener).
+    // constructor(xbox, keys, playstation, keys_wheel, keys_menu, keys_cin):
+    // an instance of each, added as children; keep `larpFn` on `this` so the
+    // weak enterFrame listener stays alive for as long as the icon itself lives.
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
@@ -804,9 +833,13 @@ fn live_classes(
     }
     code = code
         .getlocal(0)
-        .pushstring(enter_frame)
         .getlocal(0)
         .getproperty(frame)
+        .setproperty(fn_slot)
+        .getlocal(0)
+        .pushstring(enter_frame)
+        .getlocal(0)
+        .getproperty(fn_slot)
         .pushfalse()
         .pushbyte(0)
         .pushtrue()
@@ -855,7 +888,8 @@ fn live_classes(
         locals: 3,
         code,
     };
-    abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
+    let all_slots = [slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], fn_slot];
+    abc.class(base, &sprite, constructor, &all_slots, vec![(frame, on_frame)])?;
 
     let mut live_ancestry = sprite;
     live_ancestry.push(base);
@@ -933,7 +967,7 @@ pub(crate) fn with_variant_alternates(
         }
         let mut numbers = 0u64;
         for &(number, _) in &icons.icons {
-            if *variant != PromptVariant::Default && !matches!(number, 34 | 36) {
+            if *variant != PromptVariant::Default && !matches!(number, 34 | 35 | 36 | 37) {
                 continue;
             }
             let Some(&sprite) = sprites.get(&number) else {
@@ -1738,6 +1772,32 @@ mod tests {
             assert!(classes.contains(&(id, class)));
         }
         assert_eq!(exported.iter().map(|look| look.style).collect::<Vec<_>>(), [None, Some(Style::KeyCaps)]);
+    }
+
+    #[test]
+    fn wheel_menu_and_cinematic_variants_override_shoulders_and_triggers() {
+        use larp_core::pad::PadControl as C;
+
+        let bound = vec![
+            (C::LeftShoulder, vec![0x09]),
+            (C::RightShoulder, vec![b'Q']),
+            (C::LeftTrigger, vec![0x02]),
+            (C::RightTrigger, vec![0x01]),
+        ];
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightShoulder], PromptVariant::Default.overrides()), Some(vec!["Q"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftTrigger], PromptVariant::Default.overrides()), Some(vec!["RMB"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightTrigger], PromptVariant::Default.overrides()), Some(vec!["LMB"]));
+
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightShoulder], PromptVariant::Wheel.overrides()), Some(vec!["E"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftTrigger], PromptVariant::Wheel.overrides()), Some(vec!["LMB"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightTrigger], PromptVariant::Wheel.overrides()), Some(vec!["RMB"]));
+
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftShoulder], PromptVariant::Menu.overrides()), Some(vec!["Q"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightShoulder], PromptVariant::Menu.overrides()), Some(vec!["E"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftTrigger], PromptVariant::Menu.overrides()), Some(vec!["RMB"]));
+
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftTrigger], PromptVariant::Cinematic.overrides()), Some(vec!["LMB"]));
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightTrigger], PromptVariant::Cinematic.overrides()), Some(vec!["RMB"]));
     }
 
 }

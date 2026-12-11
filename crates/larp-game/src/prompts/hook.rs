@@ -649,7 +649,7 @@ fn build_served(
             .map(|&(style, movie)| (style, PromptVariant::Default, movie))
             .collect();
         if styles().contains(&Style::KeyCaps) {
-            for extra in [PromptVariant::Wheel, PromptVariant::Menu] {
+            for extra in [PromptVariant::Wheel, PromptVariant::Menu, PromptVariant::Cinematic] {
                 if let Ok(Some(copy)) = self::redrawn(original, Style::KeyCaps, extra, &fonts) {
                     all_looks.push((Some(Style::KeyCaps), extra, copy));
                 }
@@ -822,6 +822,7 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
                 PromptVariant::Default => 1,
                 PromptVariant::Wheel => 3,
                 PromptVariant::Menu => 4,
+                PromptVariant::Cinematic => 5,
             },
             other => look_index(other),
         };
@@ -1176,11 +1177,13 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
-        super::super::set_live_variant(true, false);
+        super::super::set_live_variant(true, false, false);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
-        super::super::set_live_variant(false, true);
+        super::super::set_live_variant(false, true, false);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[4]));
-        super::super::set_live_variant(false, false);
+        super::super::set_live_variant(false, false, true);
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[5]));
+        super::super::set_live_variant(false, false, false);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));

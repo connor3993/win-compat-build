@@ -3747,6 +3747,33 @@ fn trigger_for_seat(
     }
 }
 
+/// Evaluates `(left_trigger, right_trigger)`. When `swap_lmb_rmb` is set
+/// (Weapon/Item wheel sub-item cycling or Cinematic Camera speed controls),
+/// horizontal `LMB` (left) drives `LT` and `RMB` (right) drives `RT` so both
+/// behavior and keycaps align left-to-right.
+fn eval_triggers(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    flying: bool,
+    swap_lmb_rmb: bool,
+) -> (f32, f32) {
+    let (lt_bit, lt_vk, rt_bit, rt_vk) = if swap_lmb_rmb {
+        (MB_LEFT, 0x01, MB_RIGHT, 0x02)
+    } else {
+        (MB_RIGHT, 0x02, MB_LEFT, 0x01)
+    };
+    let mut lt = trigger_for_seat(keys, mb, cfg.left_trigger_vk, lt_bit, lt_vk, flying, &cfg.flight);
+    let mut rt = trigger_for_seat(keys, mb, cfg.right_trigger_vk, rt_bit, rt_vk, flying, &cfg.flight);
+    if swap_lmb_rmb
+        && matches!(cfg.left_trigger_vk, 0x01 | 0x02)
+        && matches!(cfg.right_trigger_vk, 0x01 | 0x02)
+    {
+        std::mem::swap(&mut lt, &mut rt);
+    }
+    (lt, rt)
+}
+
 /// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
 /// F10), normalized to the unit circle, used while the mouse is idle. Mouse
 /// buttons count too, like every other binding. While flying, any key claimed
@@ -3832,7 +3859,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let raw_menu_open = crate::mousehook::is_menu_open();
     let menu_open = raw_menu_open && !map_open;
     let tab_menu_open = raw_menu_open || map_open;
-    larp_game::prompts::set_live_variant(wheel_open, tab_menu_open);
 
     let mb = polled_mouse_buttons(captured);
 
@@ -3878,20 +3904,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let phone_active = phone_open && !wheel_open && !tab_menu_open;
+    let swap_ui_triggers = !phone_active && !tab_menu_open && (wheel_open || cinematic);
+    larp_game::prompts::set_live_variant(wheel_open, tab_menu_open, cinematic && !phone_active);
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
-    // mouse buttons; the hard LMB/RMB claims only stand while that trigger
-    // is not itself bound to a mouse button and, in the pilot's seat, while no
-    // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
-    let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
-    let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    // Triggers: in Weapon/Item Wheel and Cinematic Camera, LMB drives LT (left)
+    // and RMB drives RT (right) to match the horizontal UI prompts.
+    let (mut left_trigger, mut right_trigger) =
+        eval_triggers(&cfg, keys, mb, flying, swap_ui_triggers);
     // GTA5-style context-aware UI overrides (menu / weapon wheel / phone):
     // 1. Pause / Settings / Shop / Map menus: Q = LB (prev tab), E = RB (next tab);
     //    suppress Tab -> LB so only Q/E switch tabs cleanly.
@@ -3920,7 +3945,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     }
     // 3. In-game Phone: LMB = Select (A), RMB = Back/Exit (B), matching GTA5.
-    let phone_active = phone_open && !wheel_open && !tab_menu_open;
     if phone_active {
         if mb & MB_LEFT != 0 {
             buttons |= A;
@@ -3952,7 +3976,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let phone_vertical = phone_in_app ^ key_held(keys, 0x10);
     let wheel_vertical = menu_open
         || (phone_active && phone_vertical)
-        || (!phone_open && (left_trigger > 0.5 || key_held(keys, 0x12)));
+        || (!phone_open && !wheel_open && !cinematic && (left_trigger > 0.5 || key_held(keys, 0x12)));
     if wheel > 0 {
         buttons |= if wheel_vertical { UP } else { LEFT };
     } else if wheel < 0 {
@@ -6534,5 +6558,21 @@ mod tests {
         // Closing the phone resets cleanly to depth 0.
         assert!(!nav.update(false, false, false, false));
         assert!(!nav.update(true, false, false, false));
+    }
+
+    #[test]
+    fn wheel_and_cinematic_swap_lmb_to_left_trigger_and_rmb_to_right_trigger() {
+        let none_cfg = build_bindings(&parse_ini_text("aim_key = none\nshoot_key = none\n"));
+        // Normal combat: LMB = RT, RMB = LT.
+        assert_eq!(eval_triggers(&none_cfg, &[], MB_LEFT, false, false), (0.0, 1.0));
+        assert_eq!(eval_triggers(&none_cfg, &[], MB_RIGHT, false, false), (1.0, 0.0));
+        // Wheel / Cinematic: LMB = LT (left), RMB = RT (right).
+        assert_eq!(eval_triggers(&none_cfg, &[], MB_LEFT, false, true), (1.0, 0.0));
+        assert_eq!(eval_triggers(&none_cfg, &[], MB_RIGHT, false, true), (0.0, 1.0));
+
+        // Explicit Mouse1/Mouse2 Classic defaults also swap cleanly.
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        assert_eq!(eval_triggers(&classic, &[], MB_LEFT, false, true), (1.0, 0.0));
+        assert_eq!(eval_triggers(&classic, &[], MB_RIGHT, false, true), (0.0, 1.0));
     }
 }
