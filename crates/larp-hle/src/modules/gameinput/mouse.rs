@@ -3747,6 +3747,39 @@ fn trigger_for_seat(
     }
 }
 
+/// Tracks whether `Q` was already held as a vehicle opener (e.g. holding `Q` to
+/// keep the car radio wheel open) so a fresh `Q` press inside a wheel sends
+/// `LB` (`LEFT_SHOULDER`) for Radio/Media wheels while holding `Q` to open the
+/// car radio wheel keeps `D-Pad Left` held cleanly.
+struct WheelQTracker {
+    was_open: bool,
+    held_from_open: bool,
+}
+
+impl WheelQTracker {
+    const fn new() -> Self {
+        Self {
+            was_open: false,
+            held_from_open: false,
+        }
+    }
+
+    fn triggers_lb(&mut self, wheel_open: bool, driving: bool, q_held: bool) -> bool {
+        if !wheel_open {
+            self.was_open = false;
+            self.held_from_open = false;
+            return false;
+        }
+        if !self.was_open {
+            self.was_open = true;
+            self.held_from_open = driving && q_held;
+        } else if !q_held {
+            self.held_from_open = false;
+        }
+        q_held && !self.held_from_open
+    }
+}
+
 /// Evaluates `(left_trigger, right_trigger)`. When `swap_lmb_rmb` is set
 /// (Weapon/Item wheel sub-item cycling or Cinematic Camera speed controls),
 /// horizontal `LMB` (left) drives `LT` and `RMB` (right) drives `RT` so both
@@ -3933,14 +3966,31 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             buttons |= RIGHT_SHOULDER;
         }
     }
-    // 2. Weapon / Item radial wheel: ONLY E switches between Weapons and Items (RB);
-    //    suppress Q -> RB (cover) and E -> Y (interact) while the wheel is open.
+    // 2. Weapon / Item / Radio radial wheel: Q = LB (prev radio station),
+    //    E = RB (next Weapon/Item tab or next radio station); suppress Q -> RB
+    //    and E -> Y/Horn while the wheel is open.
+    let q_for_wheel_lb = {
+        static WHEEL_Q: Mutex<WheelQTracker> = Mutex::new(WheelQTracker::new());
+        WHEEL_Q
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .triggers_lb(wheel_open, driving, key_held(keys, b'Q'))
+    };
     if wheel_open {
         if key_held(keys, b'Q') {
             buttons &= !RIGHT_SHOULDER;
+            if q_for_wheel_lb {
+                if driving {
+                    buttons &= !LEFT;
+                }
+                buttons |= LEFT_SHOULDER;
+            }
         }
         if key_held(keys, b'E') {
             buttons &= !Y;
+            if driving {
+                buttons &= !LEFT_STICK;
+            }
             buttons |= RIGHT_SHOULDER;
         }
     }
@@ -6574,5 +6624,24 @@ mod tests {
         let classic = build_bindings(&preset_entries(Profile::Classic));
         assert_eq!(eval_triggers(&classic, &[], MB_LEFT, false, true), (1.0, 0.0));
         assert_eq!(eval_triggers(&classic, &[], MB_RIGHT, false, true), (0.0, 1.0));
+    }
+
+    #[test]
+    fn wheel_q_tracker_triggers_lb_for_radio_wheel_unless_held_as_car_opener() {
+        let mut tracker = WheelQTracker::new();
+        // On foot (3 opens Radio Wheel): fresh Q triggers LB cleanly.
+        assert!(!tracker.triggers_lb(true, false, false));
+        assert!(tracker.triggers_lb(true, false, true));
+        assert!(!tracker.triggers_lb(true, false, false));
+
+        // Reset when wheel closes.
+        assert!(!tracker.triggers_lb(false, true, false));
+
+        // In car: holding Q before wheel opens keeps Q as D-Pad Left opener (no LB);
+        // after releasing Q (while keeping wheel open via H/3), a new Q triggers LB.
+        assert!(!tracker.triggers_lb(true, true, true));
+        assert!(!tracker.triggers_lb(true, true, true));
+        assert!(!tracker.triggers_lb(true, true, false));
+        assert!(tracker.triggers_lb(true, true, true));
     }
 }

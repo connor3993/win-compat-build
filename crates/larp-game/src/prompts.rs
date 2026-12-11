@@ -54,6 +54,7 @@ impl PromptVariant {
         match self {
             Self::Default => &[],
             Self::Wheel => &[
+                (PadControl::LeftShoulder, b'Q'),
                 (PadControl::RightShoulder, b'E'),
                 (PadControl::LeftTrigger, 0x01),
                 (PadControl::RightTrigger, 0x02),
@@ -1788,6 +1789,7 @@ mod tests {
         assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftTrigger], PromptVariant::Default.overrides()), Some(vec!["RMB"]));
         assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightTrigger], PromptVariant::Default.overrides()), Some(vec!["LMB"]));
 
+        assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftShoulder], PromptVariant::Wheel.overrides()), Some(vec!["Q"]));
         assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightShoulder], PromptVariant::Wheel.overrides()), Some(vec!["E"]));
         assert_eq!(labels_for_with_overrides(Some(&bound), &[C::LeftTrigger], PromptVariant::Wheel.overrides()), Some(vec!["LMB"]));
         assert_eq!(labels_for_with_overrides(Some(&bound), &[C::RightTrigger], PromptVariant::Wheel.overrides()), Some(vec!["RMB"]));
