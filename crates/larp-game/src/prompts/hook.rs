@@ -875,7 +875,6 @@ mod tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
     use super::super::PromptVariant;
-    use super::super::fixtures::{icon_movie, known_icons};
     use super::super::playstation::tests::title_like;
     use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
     use super::{
@@ -1206,7 +1205,7 @@ mod tests {
         let len = broken.len() as u32;
         broken[4..8].copy_from_slice(&len.to_le_bytes());
         let fonts = std::cell::OnceCell::new();
-        let keys = super::redrawn(&broken, Style::KeyCaps, &fonts)
+        let keys = super::redrawn(&broken, Style::KeyCaps, PromptVariant::Default, &fonts)
             .ok()
             .flatten()
             .unwrap();
@@ -1215,6 +1214,7 @@ mod tests {
             super::combined(
                 &broken,
                 Some(Style::KeyCaps),
+                PromptVariant::Default,
                 keys,
                 &[(None, own), (Some(Style::KeyCaps), keys)]
             ),

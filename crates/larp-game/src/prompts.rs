@@ -71,6 +71,18 @@ impl Style {
         not(windows),
         expect(dead_code, reason = "only the Windows hook redraws the movie")
     )]
+    #[cfg_attr(
+        not(windows),
+        expect(dead_code, reason = "only the Windows hook redraws the movie")
+    )]
+    pub(crate) fn redraw(
+        self,
+        movie: &[u8],
+        glyph: &dyn Fn(char) -> Option<Glyph>,
+    ) -> Result<Vec<u8>, Refusal> {
+        self.redraw_variant(movie, glyph, PromptVariant::Default)
+    }
+
     pub(crate) fn redraw_variant(
         self,
         movie: &[u8],
@@ -1069,8 +1081,8 @@ mod tests {
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(input_labels(&move_right_stick, &[]), Some(vec!["I", "J"]));
+        assert_eq!(input_labels(&[C::RightStick], &[]), Some(vec!["H"]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
