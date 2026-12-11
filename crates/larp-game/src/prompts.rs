@@ -12,6 +12,7 @@
 //! title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use larp_core::pad::{
@@ -62,6 +63,34 @@ impl PromptVariant {
             Self::Wheel => "darner:wheel:",
             Self::Menu => "darner:menu:",
         }
+    }
+}
+
+static LIVE_VARIANT: AtomicU8 = AtomicU8::new(0);
+
+/// Updates the live keycap context (`Default`, `Wheel`, or `Menu`) so
+/// `LIVE_LINKAGE` icons (`LB` / `RB`) switch frame-by-frame without reloading
+/// the icon movie.
+pub fn set_live_variant(wheel_open: bool, menu_open: bool) {
+    let code = if wheel_open {
+        1
+    } else if menu_open {
+        2
+    } else {
+        0
+    };
+    LIVE_VARIANT.store(code, Ordering::Relaxed);
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook reads the live variant")
+)]
+pub(crate) fn live_variant() -> PromptVariant {
+    match LIVE_VARIANT.load(Ordering::Relaxed) {
+        1 => PromptVariant::Wheel,
+        2 => PromptVariant::Menu,
+        _ => PromptVariant::Default,
     }
 }
 
@@ -645,16 +674,34 @@ pub(crate) const ICON_CLASS: &[u8] = b"platform_xbsx.input_icons.Main_Button_";
 
 /// The package prefix the icon classes of a look are copied under, in
 /// place of `platform_xbsx`: `None` for the title's own Xbox pictures.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook serves alternate looks")
+)]
 pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
-    match style {
-        None => b"platform_xbox",
-        Some(Style::KeyCaps) => b"platform_keys",
-        Some(Style::PlayStation) => b"platform_ps5x",
+    alternate_platform_for(style, PromptVariant::Default)
+}
+
+pub(crate) fn alternate_platform_for(style: Option<Style>, variant: PromptVariant) -> &'static [u8] {
+    match (style, variant) {
+        (None, _) => b"platform_xbox",
+        (Some(Style::KeyCaps), PromptVariant::Default) => b"platform_keys",
+        (Some(Style::KeyCaps), PromptVariant::Wheel) => b"platform_keys_w",
+        (Some(Style::KeyCaps), PromptVariant::Menu) => b"platform_keys_m",
+        (Some(Style::PlayStation), _) => b"platform_ps5x",
     }
 }
 
+pub(crate) type LookKey = (Option<Style>, PromptVariant);
+
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 3] = [None, Some(Style::KeyCaps), Some(Style::PlayStation)];
+pub(crate) const LOOKS: [LookKey; 5] = [
+    (None, PromptVariant::Default),
+    (Some(Style::KeyCaps), PromptVariant::Default),
+    (Some(Style::PlayStation), PromptVariant::Default),
+    (Some(Style::KeyCaps), PromptVariant::Wheel),
+    (Some(Style::KeyCaps), PromptVariant::Menu),
+];
 
 /// The package prefix of the live icon classes, which show every look and
 /// keep showing the one picked now.
@@ -665,7 +712,13 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
-pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
+pub(crate) const LOOK_MARKERS: [&[u8]; 5] = [
+    b"larp_look.L0",
+    b"larp_look.L1",
+    b"larp_look.L2",
+    b"larp_look.L3",
+    b"larp_look.L4",
+];
 
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
@@ -683,6 +736,7 @@ pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Exported {
     pub(crate) style: Option<Style>,
+    pub(crate) variant: PromptVariant,
     pub(crate) numbers: u64,
 }
 
@@ -693,7 +747,7 @@ pub(crate) struct Exported {
 /// by frame.
 fn live_classes(
     abc: &mut Abc,
-    numbers: &[(u32, [Vec<u8>; 3])],
+    numbers: &[(u32, [Vec<u8>; LOOKS.len()])],
     aliases: &[(u32, Vec<u8>)],
 ) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
@@ -712,7 +766,13 @@ fn live_classes(
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
     let base = abc.class_name(LIVE_BASE)?;
-    let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
+    let slots = [
+        abc.qname(b"", b"larpLook0"),
+        abc.qname(b"", b"larpLook1"),
+        abc.qname(b"", b"larpLook2"),
+        abc.qname(b"", b"larpLook3"),
+        abc.qname(b"", b"larpLook4"),
+    ];
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -724,9 +784,8 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation): an instance of each, added as
-    // children; the frame handler run now and on every frame (a weak
-    // listener, so the icon is not kept alive by it).
+    // constructor(xbox, keys, playstation, keys_wheel, keys_menu): an instance of each,
+    // added as children; the frame handler runs now and on every frame (a weak listener).
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
@@ -757,14 +816,14 @@ fn live_classes(
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: 3,
+        parameters: LOOKS.len() as u32,
         max_stack: 8,
-        locals: 4,
+        locals: (LOOKS.len() + 1) as u32,
         code,
     };
     // larpFrame(event): the look picked now is the marker the probe gives;
     // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives neither other marker.
+    // also when the probe gives no other marker.
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
@@ -773,7 +832,7 @@ fn live_classes(
         .pushstring(probe)
         .callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..3 {
+    for look in 1..LOOKS.len() {
         code = code
             .getlocal(0)
             .getproperty(slots[look])
@@ -782,21 +841,14 @@ fn live_classes(
             .strictequals()
             .setproperty(visible);
     }
-    code = code
-        .getlocal(0)
-        .getproperty(slots[0])
-        .getlocal(2)
-        .getlex(markers[1])
-        .strictequals()
-        .not()
-        .getlocal(2)
-        .getlex(markers[2])
-        .strictequals()
-        .not()
-        .bitand()
-        .convert_b()
-        .setproperty(visible)
-        .returnvoid();
+    code = code.getlocal(0).getproperty(slots[0]);
+    for look in 1..LOOKS.len() {
+        code = code.getlocal(2).getlex(markers[look]).strictequals().not();
+        if look > 1 {
+            code = code.bitand();
+        }
+    }
+    code = code.convert_b().setproperty(visible).returnvoid();
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
@@ -821,10 +873,10 @@ fn live_classes(
                 let class = abc.class_name(class)?;
                 code = code.getlex(class);
             }
-            code = code.constructsuper(3).returnvoid();
+            code = code.constructsuper(LOOKS.len() as u32).returnvoid();
             let constructor = Body {
                 parameters: 0,
-                max_stack: 4,
+                max_stack: 8,
                 locals: 1,
                 code,
             };
@@ -849,14 +901,30 @@ pub(crate) fn with_alternates(
     looks: &[(Option<Style>, &[u8])],
     link_originals: bool,
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
-    let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
-    let read: Vec<(Option<Style>, Icons)> = looks
+    let variant_looks: Vec<(Option<Style>, PromptVariant, &[u8])> = looks
         .iter()
-        .map(|&(style, bytes)| Ok((style, read_icons(bytes)?)))
+        .map(|&(style, bytes)| (style, PromptVariant::Default, bytes))
+        .collect();
+    with_variant_alternates(base, &variant_looks, link_originals)
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook serves the icon movie")
+)]
+pub(crate) fn with_variant_alternates(
+    base: &[u8],
+    looks: &[(Option<Style>, PromptVariant, &[u8])],
+    link_originals: bool,
+) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
+    let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
+    let read: Vec<(Option<Style>, PromptVariant, Icons)> = looks
+        .iter()
+        .map(|&(style, variant, bytes)| Ok((style, variant, read_icons(bytes)?)))
         .collect::<Result<_, Refusal>>()?;
     let mut copies = Vec::new();
     let mut exported = Vec::with_capacity(read.len());
-    for (style, icons) in &read {
+    for (style, variant, icons) in &read {
         let mut sprites: HashMap<u32, u16> = HashMap::new();
         for (sprite, name) in icons.movie.classes().ok_or(Refusal::Unreadable)? {
             if let Some(number) = name.strip_prefix(ICON_CLASS).and_then(|_| icon_number(name)) {
@@ -865,17 +933,20 @@ pub(crate) fn with_alternates(
         }
         let mut numbers = 0u64;
         for &(number, _) in &icons.icons {
+            if *variant != PromptVariant::Default && !matches!(number, 34 | 36) {
+                continue;
+            }
             let Some(&sprite) = sprites.get(&number) else {
                 continue;
             };
             if number >= u64::BITS {
                 continue;
             }
-            let class = icon_class(alternate_platform(*style), number);
+            let class = icon_class(alternate_platform_for(*style, *variant), number);
             copies.push(gfx::SpriteCopy { from: &icons.movie, sprite, class });
             numbers |= 1 << number;
         }
-        exported.push(Exported { style: *style, numbers });
+        exported.push(Exported { style: *style, variant: *variant, numbers });
     }
     if copies.is_empty() {
         return Err(Refusal::NothingDrawn);
@@ -884,21 +955,30 @@ pub(crate) fn with_alternates(
     for copy in &copies {
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
     }
-    // A live class for each icon some look has; a look without it shows the
-    // first look that has it.
+    // A live class for each icon some look has; a look without it falls back
+    // to its Default variant first, then the first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
-    let live: Vec<(u32, [Vec<u8>; 3])> = (0..u64::BITS)
+    let live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
             let first = exported
                 .iter()
                 .find(|look| look.numbers & (1 << number) != 0)
-                .map_or(None, |look| look.style);
-            let class = |style: Option<Style>| {
-                let has = exported
-                    .iter()
-                    .any(|look| look.style == style && look.numbers & (1 << number) != 0);
-                icon_class(alternate_platform(if has { style } else { first }), number)
+                .map_or((None, PromptVariant::Default), |look| (look.style, look.variant));
+            let class = |(style, variant): LookKey| {
+                let has = |s, v| {
+                    exported
+                        .iter()
+                        .any(|look| look.style == s && look.variant == v && look.numbers & (1 << number) != 0)
+                };
+                let (chosen_style, chosen_variant) = if has(style, variant) {
+                    (style, variant)
+                } else if has(style, PromptVariant::Default) {
+                    (style, PromptVariant::Default)
+                } else {
+                    first
+                };
+                icon_class(alternate_platform_for(chosen_style, chosen_variant), number)
             };
             (number, LOOKS.map(class))
         })
@@ -1592,8 +1672,9 @@ mod tests {
         );
 
         // The replacement definitions include both dynamic-lookup and
-        // original-linkage classes, sharing the same three-style base.
-        let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
+        // original-linkage classes, sharing the same multi-style base.
+        let classes = super::LOOKS
+            .map(|(style, variant)| icon_class(super::alternate_platform_for(style, variant), 30));
         let mut abc = Abc::new();
         live_classes(
             &mut abc,

@@ -24,7 +24,7 @@ use larp_loader::{LoadedImage, SlotError};
 
 use super::{
     Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, PromptVariant,
-    Refusal, Style, font::Fonts, icon_class, icon_number, with_alternates,
+    Refusal, Style, font::Fonts, icon_class, icon_number, live_variant, with_variant_alternates,
 };
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
@@ -533,7 +533,7 @@ fn combined(
     base: Option<Style>,
     variant: PromptVariant,
     base_movie: &'static [u8],
-    looks: &[(Option<Style>, &[u8])],
+    looks: &[(Option<Style>, PromptVariant, &[u8])],
 ) -> &'static [u8] {
     let link_originals = LIVE_LINKAGE.load(Ordering::Acquire);
     // Linkage/export consumers must share the live class as well. Their
@@ -564,7 +564,7 @@ fn combined(
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks, link_originals) {
+    let (movie, exported) = match with_variant_alternates(base_movie, looks, link_originals) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -641,10 +641,22 @@ fn build_served(
     }
     if !redrawn.is_empty() {
         let own: &'static [u8] = own_movie(original);
-        let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
-        looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
-        for &(base, base_movie) in &looks {
-            served.push((base, combined(original, base, variant, base_movie, &looks)));
+        let base_looks: Vec<(Option<Style>, &'static [u8])> = std::iter::once((None, own))
+            .chain(redrawn.iter().map(|&(style, movie)| (Some(style), movie)))
+            .collect();
+        let mut all_looks: Vec<(Option<Style>, PromptVariant, &'static [u8])> = base_looks
+            .iter()
+            .map(|&(style, movie)| (style, PromptVariant::Default, movie))
+            .collect();
+        if styles().contains(&Style::KeyCaps) {
+            for extra in [PromptVariant::Wheel, PromptVariant::Menu] {
+                if let Ok(Some(copy)) = self::redrawn(original, Style::KeyCaps, extra, &fonts) {
+                    all_looks.push((Some(Style::KeyCaps), extra, copy));
+                }
+            }
+        }
+        for &(base, base_movie) in &base_looks {
+            served.push((base, combined(original, base, variant, base_movie, &all_looks)));
         }
     }
     served
@@ -805,7 +817,15 @@ fn live_names() -> &'static [Box<[u8]>] {
 /// look picked now.
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
-        return Some(LOOK_MARKERS[look_index(pick())]);
+        let idx = match pick() {
+            Some(Style::KeyCaps) => match live_variant() {
+                PromptVariant::Default => 1,
+                PromptVariant::Wheel => 3,
+                PromptVariant::Menu => 4,
+            },
+            other => look_index(other),
+        };
+        return Some(LOOK_MARKERS[idx]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
@@ -1156,6 +1176,12 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        super::super::set_live_variant(true, false);
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
+        super::super::set_live_variant(false, true);
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[4]));
+        super::super::set_live_variant(false, false);
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.
@@ -1216,7 +1242,10 @@ mod tests {
                 Some(Style::KeyCaps),
                 PromptVariant::Default,
                 keys,
-                &[(None, own), (Some(Style::KeyCaps), keys)]
+                &[
+                    (None, PromptVariant::Default, own),
+                    (Some(Style::KeyCaps), PromptVariant::Default, keys),
+                ],
             ),
             own
         );

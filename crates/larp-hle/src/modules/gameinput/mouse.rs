@@ -3778,6 +3778,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
     let phone_open = crate::mousehook::is_phone_active();
     let menu_open = crate::mousehook::is_menu_open() && !map_open;
+    larp_game::prompts::set_live_variant(wheel_open, menu_open);
 
     let mb = polled_mouse_buttons(captured);
 
