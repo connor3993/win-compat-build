@@ -363,10 +363,17 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Space",
     },
     ControlMeta {
+        key: "left_stick_mouse",
+        aliases: &["leftstickmouse"],
+        label: "Mouse -> Left stick (hold)",
+        about: "Hold to steer the 360-degree Left Stick with mouse velocity (stops immediately when mouse stops, unlike puzzle drag).",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
         label: "Mouse -> Right stick",
-        about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
+        about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse velocity (stops when mouse stops).",
         default_text: "Alt",
     },
     ControlMeta {
@@ -619,9 +626,12 @@ struct Bindings {
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
-    /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
-    /// with the mouse (carjacking, lockpicking, fishing; default Alt).
-    right_stick_mouse_vk: u8,
+    /// Modifiers held to steer the analog Left Stick with mouse velocity
+    /// (follows mouse motion and recenters immediately when the mouse stops).
+    left_stick_mouse_vks: Vec<u8>,
+    /// Modifiers held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
+    /// with mouse velocity (carjacking, lockpicking, pool, fishing; default Alt).
+    right_stick_mouse_vks: Vec<u8>,
     /// Keyboard fallback for the right stick (default I/K/J/L).
     right_stick_up: Vec<u8>,
     right_stick_down: Vec<u8>,
@@ -1040,7 +1050,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_left: key_for(&["moveleft", "move_left"], b'A'),
         move_right: key_for(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        left_stick_mouse_vks: optional_keys(&["leftstickmouse", "left_stick_mouse"]),
+        right_stick_mouse_vks: key_for(&["rightstickmouse", "right_stick_mouse"], 0x12),
         right_stick_up: key_for(&["rightstickup", "right_stick_up"], b'I'),
         right_stick_down: key_for(&["rightstickdown", "right_stick_down"], b'K'),
         right_stick_left: key_for(&["rightstickleft", "right_stick_left"], b'J'),
@@ -2122,6 +2133,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.left_stick_mouse_vks.contains(&vk)
+            || cfg.right_stick_mouse_vks.contains(&vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || [
@@ -3343,12 +3356,24 @@ fn mouse_stick_holds(
     let rs_mouse_held = direct_active
         && captured
         && !alt_chord
-        && cfg.right_stick_mouse_vk != 0
-        && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk);
+        && any_bound_vk_held(keys, mb, &cfg.right_stick_mouse_vks);
     let drag_ok = captured && !map_open && !alt_chord;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
     (rs_mouse_held, left_drag_held, right_drag_held)
+}
+
+fn left_stick_mouse_held(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    captured: bool,
+    map_open: bool,
+) -> bool {
+    captured
+        && !map_open
+        && !is_alt_system_chord(keys)
+        && any_bound_vk_held(keys, mb, &cfg.left_stick_mouse_vks)
 }
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
@@ -3423,7 +3448,8 @@ fn eval_buttons(
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
-            || (direct_active && cfg.right_stick_mouse_vk == vk)
+            || cfg.left_stick_mouse_vks.contains(&vk)
+            || cfg.right_stick_mouse_vks.contains(&vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
@@ -3766,20 +3792,32 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
-    // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
-    // temporarily pause direct camera look and steer the analog stick directly with the mouse,
-    // yielding to Windows Alt system chords (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
-    // Puzzle drag is disabled while driving so Mouse4/Mouse5 can lean bikes/cars cleanly.
-    let (rs_mouse_held, raw_left_drag, raw_right_drag) =
+    // Mouse-velocity stick holds (`left_stick_mouse`, `right_stick_mouse`) and puzzle drag
+    // (`left_stick_drag` / `right_stick_drag`): temporarily pause direct camera look and steer
+    // the analog stick directly with the mouse, yielding to Windows Alt system chords
+    // (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
+    // Mouse button binds yield while driving so Mouse4/Mouse5 can lean bikes/cars cleanly.
+    let (raw_rs_mouse, raw_left_drag, raw_right_drag) =
         mouse_stick_holds(&cfg, keys, mb, direct_active, captured, map_open);
+    let raw_ls_mouse = left_stick_mouse_held(&cfg, keys, mb, captured, map_open);
+    let ls_mouse_held = !driving && raw_ls_mouse;
+    let rs_mouse_held = raw_rs_mouse
+        && (!driving
+            || cfg
+                .right_stick_mouse_vks
+                .iter()
+                .any(|&vk| !is_mouse_vk(vk) && bound_vk_held(keys, mb, vk)));
     let left_drag_held = !driving && raw_left_drag;
     let right_drag_held = !driving && raw_right_drag;
     // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+    let mouse_on_pad =
+        ls_mouse_held || rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
+    static WAS_LS_MOUSE: AtomicBool = AtomicBool::new(false);
+    let was_ls_mouse = WAS_LS_MOUSE.swap(ls_mouse_held, Ordering::Relaxed);
     static WAS_WHEEL_OPEN: AtomicBool = AtomicBool::new(false);
     let was_wheel = WAS_WHEEL_OPEN.swap(wheel_open, Ordering::Relaxed);
-    if mouse_on_pad != was_on_pad || wheel_open != was_wheel {
+    if mouse_on_pad != was_on_pad || ls_mouse_held != was_ls_mouse || wheel_open != was_wheel {
         crate::mousehook::clear_motion();
         reset_look_filter();
     }
@@ -3934,6 +3972,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
+        (0.0, 0.0)
+    } else if ls_mouse_held {
+        let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
+        left_x = stronger(left_x, mx);
+        left_y = stronger(left_y, my);
         (0.0, 0.0)
     } else if flight_mouse {
         let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
@@ -4707,7 +4750,8 @@ mod tests {
             move_left: vec![b'A'],
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
-            right_stick_mouse_vk: 0x12,
+            left_stick_mouse_vks: Vec::new(),
+            right_stick_mouse_vks: vec![0x12],
             right_stick_up: vec![b'I'],
             right_stick_down: vec![b'K'],
             right_stick_left: vec![b'J'],
@@ -6380,5 +6424,22 @@ mod tests {
             decode_raw_mouse_buttons(0x0004 | 0x0010 | 0x0040 | 0x0200, false),
             (MB_RIGHT | MB_MIDDLE | MB_X1, MB_X2)
         );
+    }
+
+    #[test]
+    fn left_and_right_stick_mouse_binds_claim_side_buttons_and_detect_holds() {
+        let cfg = build_bindings(&parse_ini_text(
+            "left_stick_mouse = MOUSE4\nright_stick_mouse = ALT, MOUSE5\n",
+        ));
+        assert_eq!(cfg.left_stick_mouse_vks, vec![0x05]);
+        assert_eq!(cfg.right_stick_mouse_vks, vec![0x12, 0x06]);
+        // Neither Mouse4 nor Mouse5 leaks into default LB/RB fallback.
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, false, false, true), 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X2, false, false, true), 0);
+        // Mouse4 activates left_stick_mouse; Alt or Mouse5 activates right_stick_mouse.
+        assert!(left_stick_mouse_held(&cfg, &[], MB_X1, true, false));
+        assert!(!left_stick_mouse_held(&cfg, &[], MB_X2, true, false));
+        assert_eq!(mouse_stick_holds(&cfg, &[], MB_X2, true, true, false), (true, false, false));
+        assert_eq!(mouse_stick_holds(&cfg, &[ks(0xA4)], 0, true, true, false), (true, false, false));
     }
 }
